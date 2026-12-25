@@ -16,7 +16,7 @@ if [ $# -ge 1 ] && [ "$1" != "--local" ]; then
     GO_BIN="${GO_BIN:-$(command -v go || echo "$HOME/.local/bin/go")}"
     echo "[1/4] Building ${DAEMON_NAME} (CGO_ENABLED=0 linux/arm64)..."
     mkdir -p "${APP_DIR}/build"
-    (cd "${APP_DIR}/daemon" && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "${GO_BIN}" build -ldflags="-s -w" -o "${APP_DIR}/build/${DAEMON_NAME}" .)
+    (cd "${APP_DIR}/daemon" && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "${GO_BIN}" build -trimpath -ldflags="-s -w" -o "${APP_DIR}/build/${DAEMON_NAME}" .)
 
     echo "[2/4] Uploading FishWhatsApp to ${REMOTE}..."
     ssh "$REMOTE" "rm -rf /tmp/${APP_NAME}-install && mkdir -p /tmp/${APP_NAME}-install"

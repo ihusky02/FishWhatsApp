@@ -8,34 +8,42 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 | :---: | :---: | :---: | :---: |
 | ![Chats](screenshots/01-chats.png) | ![Conversation](screenshots/02-conversation.png) | ![VoIP Call](screenshots/03-voip-call.png) | ![Settings](screenshots/04-settings.png) |
 
+## What's New
+
+### `v0.1.1` — VoIP Outgoing Ringback & Sailfish OS PulseAudio Routing Fix
+
+- **Outgoing VoIP ringback & call-end tones:** Added a pure-Go 16 kHz PCM tone synthesizer (`daemon/voip.go`) that plays a smooth 425 Hz outgoing ringback tone (1 s on / 3 s off) as soon as an outgoing call starts, stops immediately when the call is answered or ended, and plays a brief busy/rejected or remote-disconnect tone when the remote party declines or hangs up (covered by unit tests in `daemon/voip_audio_test.go`).
+- **Sailfish OS PulseAudio VoIP sink routing fix:** On Sailfish OS, `module-policy-enforcement` assigns `pacat` streams to the `player` group and reroutes them from `sink.primary_output` to `sink.deep_buffer`, breaking earpiece/speaker port switching. The daemon now pins active VoIP and ringback `pacat` streams back to `sink.primary_output` (`pactl move-sink-input` with `LC_ALL=C` parsing) and applies the selected audio port (`output-earpiece`, `output-speaker`, or `output-bluetooth_sco`) live — both while ringing and during an active call.
+- **Reproducible installer build flags:** Updated `install.sh` to pass `-trimpath` alongside `-ldflags="-s -w"`.
+
+### `v0.1.0` — Initial Stable Release & Security Hardening
+
+- **Kernel-enforced media & avatar confinement (`os.OpenRoot`):** `/api/media/` and `/api/avatars/` use Go 1.26 `os.OpenRoot` + `http.ServeFileFS` with strict filename validation and regular-file checks, blocking path traversal and symlink escapes out of the data directories (covered by unit tests in `daemon/api_security_test.go`).
+- **Memory-safe daemon & reproducible flags:** Built with Go 1.26 (`CGO_ENABLED=0`, `-trimpath -ldflags="-s -w"`), preserving Go 1.26's default hybrid post-quantum TLS 1.3 key exchange (`X25519MLKEM768`).
+- **End-to-End Encryption:** Messages and calls use WhatsApp/Signal protocol E2EE locally inside the companion daemon.
+
 ## Architecture
 
 - **`daemon/` (`harbour-fishwhatsappd`)** — pure-Go (`Go 1.26`, `CGO_ENABLED=0`) background daemon running as a `systemd --user` service:
   - WhatsApp Multi-Device protocol via `github.com/polymorfa/hypermeow`,
   - Native VoIP engine (1:1 audio/video, audio-to-video upgrade, reactions, group calls, pure-Go **MLow** codec) via `github.com/purpshell/meowcaller`,
-  - Full-duplex audio over PulseAudio (`parec`/`pacat` 16 kHz with earpiece / speaker / Bluetooth SCO port routing via `pactl`),
+  - Full-duplex audio over PulseAudio (`parec`/`pacat` 16 kHz pinned to `sink.primary_output` with live earpiece / speaker / Bluetooth SCO port routing via `pactl`, plus local outgoing ringback and disconnect tones),
   - H.264 Annex-B video via `gst-launch-1.0` (`droidcamsrc`/`droidvenc` + `avdec_h264`),
   - Local SQLite store (`modernc.org/sqlite`) + native Sailfish OS D-Bus notifications & NGFD ringtones,
   - Local HTTP + Server-Sent Events API bound to `127.0.0.1:18745`.
 - **`python/fishwhatsapp_bridge.py`** — lightweight PyOtherSide bridge (SSE → QML, OGG/Opus voice-note recording, safe file picker).
 - **`qml/`** — native Sailfish OS Silica UI (Chats, Statuses, Calls, VoIP Call screen, QR & 8-digit phone-number pairing, Cover Page).
 
-## Security Hardening (`v0.1.0`)
-
-- **Kernel-enforced media & avatar confinement (`os.OpenRoot`):** `/api/media/` and `/api/avatars/` use Go 1.26 `os.OpenRoot` + `http.ServeFileFS` with strict filename validation and regular-file checks, blocking path traversal and symlink escapes out of the data directories (covered by unit tests in `daemon/api_security_test.go`).
-- **Memory-safe daemon & reproducible flags:** Built with Go 1.26 (`CGO_ENABLED=0`, `-trimpath -ldflags="-s -w"`), preserving Go 1.26's default hybrid post-quantum TLS 1.3 key exchange (`X25519MLKEM768`).
-- **End-to-End Encryption:** Messages and calls use WhatsApp/Signal protocol E2EE locally inside the companion daemon.
-
 ## Installation
 
 ### Option 1: From GitHub Release (on-device, no Go required)
 
-Download `FishWhatsApp-v0.1.0.tar.gz` and `FishWhatsApp-v0.1.0.tar.gz.sha256` from the Releases page, verify the checksum, and install:
+Download `FishWhatsApp-v0.1.1.tar.gz` and `FishWhatsApp-v0.1.1.tar.gz.sha256` from the Releases page, verify the checksum, and install:
 
 ```bash
-sha256sum -c FishWhatsApp-v0.1.0.tar.gz.sha256
-tar -xzf FishWhatsApp-v0.1.0.tar.gz
-cd FishWhatsApp-v0.1.0
+sha256sum -c FishWhatsApp-v0.1.1.tar.gz.sha256
+tar -xzf FishWhatsApp-v0.1.1.tar.gz
+cd FishWhatsApp-v0.1.1
 devel-su ./install.sh --local
 ```
 
@@ -44,6 +52,34 @@ devel-su ./install.sh --local
 ```bash
 ./install.sh root@<PHONE_IP>
 ```
+
+## Updating
+
+Updating preserves your paired WhatsApp session, chat history, contacts, call logs, and downloaded media (`~/.local/share/harbour-fishwhatsapp/`). The installer automatically stops the running daemon, replaces `/usr/bin/harbour-fishwhatsappd` and `/usr/share/harbour-fishwhatsapp/`, reloads systemd, and restarts `harbour-fishwhatsappd.service`.
+
+### Option 1: Update directly on Sailfish OS (from GitHub Release)
+
+1. Close the FishWhatsApp app if it is currently open.
+2. Download the latest `FishWhatsApp-vX.Y.Z.tar.gz` and `FishWhatsApp-vX.Y.Z.tar.gz.sha256` from the [Releases](https://github.com/ihusky02/FishWhatsApp/releases) page to your phone.
+3. Verify the checksum and run the local installer:
+
+```bash
+sha256sum -c FishWhatsApp-v0.1.1.tar.gz.sha256
+tar -xzf FishWhatsApp-v0.1.1.tar.gz
+cd FishWhatsApp-v0.1.1
+devel-su ./install.sh --local
+```
+
+4. Reopen FishWhatsApp and verify the daemon is running (`systemctl --user status harbour-fishwhatsappd`).
+
+### Option 2: Update from source over SSH
+
+```bash
+git pull --ff-only
+./install.sh root@<PHONE_IP>
+```
+
+If FishWhatsApp was open on the phone during the update, close and reopen the app so the updated QML/Python UI files are loaded.
 
 ## On-Device Diagnostics
 

@@ -72,9 +72,13 @@ type VoIPManager struct {
 	snap          CallSnapshot
 	audioStarted  bool
 	videoStarted  bool
+	audioCancel   context.CancelFunc
 	micCmd        *exec.Cmd
 	spkCmd        *exec.Cmd
 	spkStdin      io.WriteCloser
+	ringCmd       *exec.Cmd
+	ringCancel    context.CancelFunc
+	endToneCancel context.CancelFunc
 	camCmd        *exec.Cmd
 	decCmd        *exec.Cmd
 	decStdin      io.WriteCloser
@@ -168,7 +172,10 @@ func (v *VoIPManager) Shutdown() {
 	if c != nil {
 		_ = c.Hangup()
 	}
+	v.mu.Lock()
 	v.stopMediaLocked()
+	v.stopEndToneLocked()
+	v.mu.Unlock()
 }
 
 func (v *VoIPManager) Snapshot() CallSnapshot {
@@ -247,6 +254,7 @@ func (v *VoIPManager) handleIncomingCall(call *meowcaller.Call) {
 		_ = call.Reject()
 		return
 	}
+	v.stopEndToneLocked()
 	v.currentCall = call
 	v.audioStarted = false
 	v.videoStarted = false
@@ -336,6 +344,7 @@ func (v *VoIPManager) StartCall(ctx context.Context, target string, video bool) 
 	}
 
 	v.mu.Lock()
+	v.stopEndToneLocked()
 	v.currentCall = call
 	v.audioStarted = false
 	v.videoStarted = false
@@ -372,6 +381,9 @@ func (v *VoIPManager) StartCall(ctx context.Context, target string, video bool) 
 	log.Printf("[voip] outgoing call %s created for %s (%s / %s), phase=%s", call.ID(), peerName, peerPhone, peerJID, phaseToString(call.State()))
 	v.attachCallCallbacks(call)
 	v.reconcilePostAttach(call)
+	if st := call.State(); st != meowcaller.CallPhaseActive && st != meowcaller.CallPhaseEnded {
+		v.startRingback(call, route)
+	}
 	v.emit()
 	return v.Snapshot(), nil
 }
@@ -426,6 +438,7 @@ func (v *VoIPManager) StartGroupCall(ctx context.Context, groupJID string, targe
 	now := time.Now().Unix()
 
 	v.mu.Lock()
+	v.stopEndToneLocked()
 	v.currentCall = call
 	v.audioStarted = false
 	v.videoStarted = false
@@ -461,6 +474,9 @@ func (v *VoIPManager) StartGroupCall(ctx context.Context, groupJID string, targe
 
 	v.attachCallCallbacks(call)
 	v.reconcilePostAttach(call)
+	if st := call.State(); st != meowcaller.CallPhaseActive && st != meowcaller.CallPhaseEnded {
+		v.startRingback(call, "speaker")
+	}
 	v.emit()
 	return v.Snapshot(), nil
 }
@@ -635,6 +651,10 @@ func (v *VoIPManager) finalizeCall(call *meowcaller.Call, reason string) {
 		EndedAt:     now,
 		DurationSec: dur,
 	}
+	wasAnswered := v.snap.AnsweredAt > 0
+	prevRoute := v.snap.AudioRoute
+	prevDirection := v.snap.Direction
+
 	v.snap.Active = false
 	v.snap.Phase = "ended"
 	v.snap.EndReason = reason
@@ -644,7 +664,11 @@ func (v *VoIPManager) finalizeCall(call *meowcaller.Call, reason string) {
 	v.mu.Unlock()
 
 	_ = v.store.UpsertCallLog(cl)
-	v.setPulsePort("output-speaker")
+	if strings.EqualFold(reason, "hangup") || strings.EqualFold(reason, "rejected") && prevDirection == "incoming" {
+		v.setPulsePort("output-speaker")
+	} else {
+		go v.playEndTone(prevRoute, reason, wasAnswered)
+	}
 	v.emit()
 	v.hub.Publish("call_log_updated", cl)
 }
@@ -715,21 +739,40 @@ func (v *VoIPManager) SetMuted(muted bool) error {
 	return nil
 }
 
-func (v *VoIPManager) SetAudioRoute(route string) error {
-	port := "output-earpiece"
+func pulsePortForRoute(route string) string {
 	switch route {
 	case "speaker":
-		port = "output-speaker"
+		return "output-speaker"
 	case "bluetooth":
-		port = "output-bluetooth_sco"
+		return "output-bluetooth_sco"
+	default:
+		return "output-earpiece"
+	}
+}
+
+func (v *VoIPManager) SetAudioRoute(route string) error {
+	switch route {
+	case "speaker", "bluetooth":
 	default:
 		route = "earpiece"
-		port = "output-earpiece"
 	}
-	v.setPulsePort(port)
+	port := pulsePortForRoute(route)
+
 	v.mu.Lock()
 	v.snap.AudioRoute = route
+	var pids []int
+	if v.spkCmd != nil && v.spkCmd.Process != nil {
+		pids = append(pids, v.spkCmd.Process.Pid)
+	}
+	if v.ringCmd != nil && v.ringCmd.Process != nil {
+		pids = append(pids, v.ringCmd.Process.Pid)
+	}
 	v.mu.Unlock()
+
+	for _, pid := range pids {
+		v.movePIDToPrimaryOutput(pid)
+	}
+	v.setPulsePort(port)
 	v.emit()
 	return nil
 }
@@ -813,14 +856,399 @@ func (v *VoIPManager) AddParticipant(ctx context.Context, target string) error {
 	return call.AddParticipant(ctx, norm)
 }
 
+func pactlCommand(args ...string) *exec.Cmd {
+	cmd := exec.Command("pactl", args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	return cmd
+}
+
 func (v *VoIPManager) setPulsePort(port string) {
 	if _, err := exec.LookPath("pactl"); err != nil {
 		return
 	}
-	cmd := exec.Command("pactl", "set-sink-port", "sink.primary_output", port)
+	cmd := pactlCommand("set-sink-port", "sink.primary_output", port)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		log.Printf("[voip] pactl set-sink-port %s failed: %v (%s)", port, err, strings.TrimSpace(string(out)))
 	}
+}
+
+func (v *VoIPManager) currentPulsePort() string {
+	v.mu.RLock()
+	route := v.snap.AudioRoute
+	v.mu.RUnlock()
+	return pulsePortForRoute(route)
+}
+
+// parseSinkInputForPID parses `LC_ALL=C pactl list sink-inputs` output and returns the
+// sink-input index and its current sink index for a given pacat process PID.
+func parseSinkInputForPID(output string, pid int) (sinkInputID string, sinkID string, found bool) {
+	wantPID := fmt.Sprintf(`application.process.id = "%d"`, pid)
+	var curID, curSink string
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "Sink Input #") {
+			curID = strings.TrimPrefix(line, "Sink Input #")
+			curSink = ""
+			continue
+		}
+		if curID == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "Sink: ") {
+			curSink = strings.TrimSpace(strings.TrimPrefix(line, "Sink: "))
+			continue
+		}
+		if line == wantPID {
+			return curID, curSink, true
+		}
+	}
+	return "", "", false
+}
+
+// parsePrimaryOutputSinkID parses `LC_ALL=C pactl list short sinks` and returns the numeric
+// index of `sink.primary_output` if present.
+func parsePrimaryOutputSinkID(output string) string {
+	for _, rawLine := range strings.Split(output, "\n") {
+		fields := strings.Fields(rawLine)
+		if len(fields) >= 2 && fields[1] == "sink.primary_output" {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+// movePIDToPrimaryOutput moves the PulseAudio sink-input owned by pid onto sink.primary_output.
+// On Sailfish OS, module-policy-enforcement matches `exe = pacat -> group = player` and moves
+// pacat streams to sink.deep_buffer unless explicitly pinned back to sink.primary_output.
+func (v *VoIPManager) movePIDToPrimaryOutput(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if _, err := exec.LookPath("pactl"); err != nil {
+		return false
+	}
+	out, err := pactlCommand("list", "sink-inputs").Output()
+	if err != nil {
+		return false
+	}
+	idx, curSink, ok := parseSinkInputForPID(string(out), pid)
+	if !ok || idx == "" {
+		return false
+	}
+	primaryID := ""
+	if sinksOut, serr := pactlCommand("list", "short", "sinks").Output(); serr == nil {
+		primaryID = parsePrimaryOutputSinkID(string(sinksOut))
+	}
+	if primaryID == "" || curSink != primaryID {
+		if mOut, merr := pactlCommand("move-sink-input", idx, "sink.primary_output").CombinedOutput(); merr != nil {
+			log.Printf("[voip] pactl move-sink-input %s -> sink.primary_output failed: %v (%s)", idx, merr, strings.TrimSpace(string(mOut)))
+		} else {
+			log.Printf("[voip] pinned sink-input #%s (pid=%d) to sink.primary_output (was sink=%s)", idx, pid, curSink)
+		}
+	}
+	return true
+}
+
+// pinStreamToPrimaryOutput waits briefly for a newly spawned pacat stream to appear in
+// PulseAudio, moves it onto sink.primary_output, and applies the desired earpiece/speaker port.
+func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, overridePort string) {
+	if pid <= 0 {
+		return
+	}
+	portToApply := func() string {
+		if overridePort != "" {
+			return overridePort
+		}
+		return v.currentPulsePort()
+	}
+
+	delays := []time.Duration{
+		40 * time.Millisecond,
+		70 * time.Millisecond,
+		100 * time.Millisecond,
+		120 * time.Millisecond,
+		150 * time.Millisecond,
+		200 * time.Millisecond,
+		250 * time.Millisecond,
+		300 * time.Millisecond,
+	}
+	pinned := false
+	for _, d := range delays {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(d):
+		}
+		if v.movePIDToPrimaryOutput(pid) {
+			v.setPulsePort(portToApply())
+			pinned = true
+			break
+		}
+	}
+	if !pinned {
+		return
+	}
+	// One follow-up check after 300ms in case policy-enforcement re-routed on stream resume
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(300 * time.Millisecond):
+	}
+	if v.movePIDToPrimaryOutput(pid) {
+		v.setPulsePort(portToApply())
+	}
+}
+
+// appendToneSamples appends a smooth sine-wave tone (with soft raised-cosine fade-in/out to
+// avoid clicks) onto dst at the given sample rate.
+func appendToneSamples(dst []float32, sampleRate int, freqHz float64, durMs int, amp float32) []float32 {
+	n := sampleRate * durMs / 1000
+	if n <= 0 {
+		return dst
+	}
+	fadeSamples := sampleRate * 12 / 1000 // 12 ms smooth edge envelope
+	if fadeSamples*2 > n {
+		fadeSamples = n / 2
+	}
+	start := len(dst)
+	dst = append(dst, make([]float32, n)...)
+	omega := 2.0 * math.Pi * freqHz / float64(sampleRate)
+	for i := 0; i < n; i++ {
+		env := 1.0
+		if fadeSamples > 0 {
+			if i < fadeSamples {
+				env = 0.5 * (1.0 - math.Cos(math.Pi*float64(i)/float64(fadeSamples)))
+			} else if i >= n-fadeSamples {
+				rem := n - 1 - i
+				env = 0.5 * (1.0 - math.Cos(math.Pi*float64(rem)/float64(fadeSamples)))
+			}
+		}
+		dst[start+i] = float32(float64(amp) * env * math.Sin(omega*float64(i)))
+	}
+	return dst
+}
+
+func appendSilenceSamples(dst []float32, sampleRate int, durMs int) []float32 {
+	n := sampleRate * durMs / 1000
+	if n <= 0 {
+		return dst
+	}
+	return append(dst, make([]float32, n)...)
+}
+
+func pcmFloat32ToBytes(pcm []float32) []byte {
+	buf := make([]byte, len(pcm)*4)
+	for i, sample := range pcm {
+		if sample > 1.0 {
+			sample = 1.0
+		} else if sample < -1.0 {
+			sample = -1.0
+		}
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(sample))
+	}
+	return buf
+}
+
+// buildRingbackCycle creates one 4-second outgoing ringback cycle at 16 kHz:
+// 1.0 s smooth 425 Hz tone (ETSI/PL standard) + 3.0 s silence.
+func buildRingbackCycle(sampleRate int) []float32 {
+	var pcm []float32
+	pcm = appendToneSamples(pcm, sampleRate, 425.0, 1000, 0.22)
+	pcm = appendSilenceSamples(pcm, sampleRate, 3000)
+	return pcm
+}
+
+// buildEndTonePCM creates a brief audible tone when a call is rejected/busy or ended remotely.
+func buildEndTonePCM(sampleRate int, wasAnswered bool) []float32 {
+	var pcm []float32
+	if wasAnswered {
+		// Gentle descending two-tone disconnect cue
+		pcm = appendToneSamples(pcm, sampleRate, 440.0, 130, 0.20)
+		pcm = appendSilenceSamples(pcm, sampleRate, 50)
+		pcm = appendToneSamples(pcm, sampleRate, 350.0, 170, 0.18)
+		pcm = appendSilenceSamples(pcm, sampleRate, 80)
+	} else {
+		// 3 short busy/rejected beeps (425 Hz)
+		for i := 0; i < 3; i++ {
+			pcm = appendToneSamples(pcm, sampleRate, 425.0, 150, 0.22)
+			pcm = appendSilenceSamples(pcm, sampleRate, 100)
+		}
+	}
+	return pcm
+}
+
+func (v *VoIPManager) startRingback(call *meowcaller.Call, route string) {
+	pacatPath, err := exec.LookPath("pacat")
+	if err != nil {
+		return
+	}
+
+	v.mu.Lock()
+	if v.currentCall != call || v.audioStarted {
+		v.mu.Unlock()
+		return
+	}
+	v.stopRingbackLocked()
+	ringCtx, cancel := context.WithCancel(context.Background())
+	cmd := exec.Command(pacatPath,
+		"--playback",
+		"--format=float32le",
+		"--rate=16000",
+		"--channels=1",
+		"--latency-msec=40",
+		"--stream-name=FishWhatsApp Ringback",
+		"--property=media.role=phone",
+		"-d", "sink.primary_output",
+	)
+	stderr, _ := cmd.StderrPipe()
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		v.mu.Unlock()
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		v.mu.Unlock()
+		log.Printf("[voip] start ringback pacat failed: %v", err)
+		return
+	}
+	v.ringCmd = cmd
+	v.ringCancel = cancel
+	pid := cmd.Process.Pid
+	v.mu.Unlock()
+
+	go logCmdStderr("pacat-ringback", stderr)
+	v.setPulsePort(pulsePortForRoute(route))
+	go v.pinStreamToPrimaryOutput(ringCtx, pid, "")
+	log.Printf("[voip] outgoing ringback tone started (route=%s, pid=%d)", route, pid)
+
+	go func() {
+		defer func() {
+			_ = stdin.Close()
+			_ = cmd.Wait()
+		}()
+		const sampleRate = 16000
+		const chunkSamples = 320 // 20 ms
+		cycle := buildRingbackCycle(sampleRate)
+		offset := 0
+
+		writeChunk := func() bool {
+			end := offset + chunkSamples
+			var chunk []float32
+			if end <= len(cycle) {
+				chunk = cycle[offset:end]
+				offset = end
+				if offset >= len(cycle) {
+					offset = 0
+				}
+			} else {
+				chunk = make([]float32, 0, chunkSamples)
+				chunk = append(chunk, cycle[offset:]...)
+				rem := chunkSamples - len(chunk)
+				chunk = append(chunk, cycle[:rem]...)
+				offset = rem
+			}
+			if _, werr := stdin.Write(pcmFloat32ToBytes(chunk)); werr != nil {
+				return false
+			}
+			return true
+		}
+
+		// Prefill 60 ms so playback starts immediately without underrun
+		for i := 0; i < 3; i++ {
+			if ringCtx.Err() != nil || !writeChunk() {
+				return
+			}
+		}
+
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ringCtx.Done():
+				return
+			case <-ticker.C:
+				if !writeChunk() {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (v *VoIPManager) stopRingbackLocked() {
+	if v.ringCancel != nil {
+		v.ringCancel()
+		v.ringCancel = nil
+	}
+	if v.ringCmd != nil && v.ringCmd.Process != nil {
+		_ = v.ringCmd.Process.Kill()
+	}
+	v.ringCmd = nil
+}
+
+func (v *VoIPManager) stopEndToneLocked() {
+	if v.endToneCancel != nil {
+		v.endToneCancel()
+		v.endToneCancel = nil
+	}
+}
+
+func (v *VoIPManager) playEndTone(route string, reason string, wasAnswered bool) {
+	pacatPath, err := exec.LookPath("pacat")
+	if err != nil {
+		v.setPulsePort("output-speaker")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	v.mu.Lock()
+	if v.currentCall != nil {
+		v.mu.Unlock()
+		cancel()
+		return
+	}
+	v.stopEndToneLocked()
+	v.endToneCancel = cancel
+	v.mu.Unlock()
+
+	defer func() {
+		cancel()
+		v.mu.Lock()
+		noActiveCall := v.currentCall == nil
+		v.mu.Unlock()
+		if noActiveCall {
+			v.setPulsePort("output-speaker")
+		}
+	}()
+
+	cmd := exec.CommandContext(ctx, pacatPath,
+		"--playback",
+		"--format=float32le",
+		"--rate=16000",
+		"--channels=1",
+		"--latency-msec=40",
+		"--stream-name=FishWhatsApp EndTone",
+		"--property=media.role=phone",
+		"-d", "sink.primary_output",
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		return
+	}
+	port := pulsePortForRoute(route)
+	v.setPulsePort(port)
+	go v.pinStreamToPrimaryOutput(ctx, cmd.Process.Pid, port)
+
+	pcm := buildEndTonePCM(16000, wasAnswered)
+	_, _ = stdin.Write(pcmFloat32ToBytes(pcm))
+	_ = stdin.Close()
+	_ = cmd.Wait()
+	log.Printf("[voip] played end tone (reason=%s, answered=%v, route=%s)", reason, wasAnswered, route)
 }
 
 // bufferedMicSource continuously drains parec in a background goroutine into a tiny
@@ -917,16 +1345,14 @@ func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
 		v.mu.Unlock()
 		return
 	}
+	v.stopRingbackLocked()
+	v.stopEndToneLocked()
+	audioCtx, audioCancel := context.WithCancel(context.Background())
+	v.audioCancel = audioCancel
 	v.audioStarted = true
 	v.mu.Unlock()
 
-	if route == "speaker" {
-		v.setPulsePort("output-speaker")
-	} else if route == "bluetooth" {
-		v.setPulsePort("output-bluetooth_sco")
-	} else {
-		v.setPulsePort("output-earpiece")
-	}
+	v.setPulsePort(pulsePortForRoute(route))
 
 	// 1) Speaker output via pacat (float32le, 16000 Hz, mono, low latency)
 	if pacatPath, err := exec.LookPath("pacat"); err == nil {
@@ -949,19 +1375,13 @@ func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
 				v.spkStdin = stdin
 				v.mu.Unlock()
 
+				go v.pinStreamToPrimaryOutput(audioCtx, spkCmd.Process.Pid, "")
+
 				call.Receive(meowcaller.SinkFunc(func(pcm []float32) {
 					if len(pcm) == 0 {
 						return
 					}
-					buf := make([]byte, len(pcm)*4)
-					for i, sample := range pcm {
-						if sample > 1.0 {
-							sample = 1.0
-						} else if sample < -1.0 {
-							sample = -1.0
-						}
-						binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(sample))
-					}
+					buf := pcmFloat32ToBytes(pcm)
 					v.mu.RLock()
 					w := v.spkStdin
 					v.mu.RUnlock()
@@ -969,7 +1389,7 @@ func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
 						_, _ = w.Write(buf)
 					}
 				}))
-				log.Printf("[voip] PulseAudio speaker bridge started (16kHz float32le)")
+				log.Printf("[voip] PulseAudio speaker bridge started (16kHz float32le, pid=%d)", spkCmd.Process.Pid)
 			} else {
 				log.Printf("[voip] start pacat failed: %v", err)
 			}
@@ -1145,6 +1565,12 @@ func (v *VoIPManager) stopCameraLocked() {
 }
 
 func (v *VoIPManager) stopMediaLocked() {
+	v.stopRingbackLocked()
+	if v.audioCancel != nil {
+		v.audioCancel()
+		v.audioCancel = nil
+	}
+
 	if v.micCmd != nil && v.micCmd.Process != nil {
 		_ = v.micCmd.Process.Kill()
 		_ = v.micCmd.Wait()
