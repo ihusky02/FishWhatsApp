@@ -4,6 +4,7 @@
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -99,6 +100,70 @@ def get_data_dir():
     return DATA_DIR
 
 
+_DEFAULT_COUNTRY = {
+    "pl": "PL", "en": "US", "de": "DE", "fr": "FR", "es": "ES",
+    "it": "IT", "fi": "FI", "sv": "SE", "cs": "CZ", "sk": "SK",
+    "nl": "NL", "pt": "PT", "ru": "RU", "uk": "UA", "no": "NO",
+    "da": "DK", "hu": "HU", "ro": "RO", "tr": "TR",
+}
+
+
+def detect_system_locale():
+    """Detect active Sailfish OS language (env vars -> ~/.config/locale.conf -> /etc/locale.conf)."""
+    raw = ""
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        val = (os.environ.get(var) or "").strip()
+        if val and val.lower() not in ("c", "posix", "c.utf-8", "c.utf8"):
+            raw = val.split(":")[0].strip()
+            break
+    if not raw:
+        for path in (os.path.expanduser("~/.config/locale.conf"), "/etc/locale.conf"):
+            if not os.path.isfile(path):
+                continue
+            try:
+                found = {}
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        k, v = line.split("=", 1)
+                        v = v.strip().strip('"').strip("'")
+                        if v and v.lower() not in ("c", "posix", "c.utf-8", "c.utf8"):
+                            found[k.strip()] = v
+                for key in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+                    if key in found:
+                        raw = found[key].split(":")[0].strip()
+                        break
+                if raw:
+                    break
+            except OSError:
+                pass
+    if not raw:
+        raw = "en_US.UTF-8"
+
+    base = re.split(r"[.@]", raw)[0]
+    parts = re.split(r"[_-]", base)
+    lang = parts[0].lower() if parts and len(parts[0]) == 2 and parts[0].isalpha() else "en"
+    country = (
+        parts[1].upper()
+        if len(parts) > 1 and len(parts[1]) == 2 and parts[1].isalpha()
+        else _DEFAULT_COUNTRY.get(lang, "US")
+    )
+    ui_lang = "pl" if lang == "pl" else "en"
+    return {
+        "lang": ui_lang,
+        "system_lang": lang,
+        "country": country,
+        "bcp47": f"{lang}-{country}",
+        "raw": raw,
+    }
+
+
+def _py_tr(en_str, pl_str):
+    return pl_str if detect_system_locale()["lang"] == "pl" else en_str
+
+
 def ensure_daemon():
     """Ensure harbour-fishwhatsappd is running locally."""
     res = _request("GET", "/api/health", timeout=2)
@@ -136,7 +201,7 @@ def ensure_daemon():
                 start_new_session=True,
             )
         except Exception as e:
-            return {"ok": False, "error": f"Nie udało się uruchomić demona: {e}"}
+            return {"ok": False, "error": _py_tr(f"Failed to start daemon: {e}", f"Nie udało się uruchomić demona: {e}")}
 
     for _ in range(15):
         time.sleep(0.35)
@@ -144,7 +209,7 @@ def ensure_daemon():
         if res.get("ok"):
             return res
 
-    return {"ok": False, "error": "Demon harbour-fishwhatsappd nie odpowiada"}
+    return {"ok": False, "error": _py_tr("Daemon harbour-fishwhatsappd is not responding", "Demon harbour-fishwhatsappd nie odpowiada")}
 
 
 def _sse_loop():
@@ -174,6 +239,8 @@ def _sse_loop():
 def init_bridge():
     global _sse_started
     health = ensure_daemon()
+    if isinstance(health, dict):
+        health["locale"] = detect_system_locale()
     with _sse_lock:
         if not _sse_started:
             _sse_started = True
@@ -436,7 +503,7 @@ def start_voice_record():
                 out_path,
             ]
         else:
-            return {"ok": False, "error": "Brak gst-launch-1.0 oraz parec do nagrywania"}
+            return {"ok": False, "error": _py_tr("Missing gst-launch-1.0 and parec for voice recording", "Brak gst-launch-1.0 oraz parec do nagrywania")}
 
         try:
             _rec_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -459,7 +526,7 @@ def stop_voice_record():
         _rec_started_at = 0.0
 
     if proc is None:
-        return {"ok": False, "error": "Brak aktywnego nagrania"}
+        return {"ok": False, "error": _py_tr("No active voice recording", "Brak aktywnego nagrania")}
     try:
         proc.send_signal(signal.SIGINT)
         proc.wait(timeout=3)

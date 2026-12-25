@@ -47,7 +47,7 @@ CoverBackground {
             font.pixelSize: Theme.fontSizeMedium
             font.bold: true
             color: "#A5D6A7"
-            text: (appWindow.activeCall.is_video ? "📹 " : "📞 ") + (appWindow.activeCall.peer_name || "Połączenie")
+            text: (appWindow.activeCall.is_video ? "📹 " : "📞 ") + (appWindow.activeCall.peer_name || appWindow.tr("call_generic"))
         }
 
         Label {
@@ -57,7 +57,7 @@ CoverBackground {
             color: Theme.secondaryColor
             text: appWindow.activeCall.phase === "active"
                   ? Helpers.formatDuration(appWindow.activeCall.duration_sec)
-                  : Helpers.callPhaseLabel(appWindow.activeCall.phase, appWindow.activeCall.direction)
+                  : Helpers.callPhaseLabel(appWindow.uiLang, appWindow.activeCall.phase, appWindow.activeCall.direction)
         }
 
         Label {
@@ -76,10 +76,10 @@ CoverBackground {
             font.pixelSize: Theme.fontSizeExtraSmall
             color: Theme.secondaryColor
             text: !appWindow.paired
-                  ? "Wymaga parowania"
+                  ? appWindow.tr("needs_pairing")
                   : (appWindow.totalUnread > 0
-                     ? "nieprzeczytanych"
-                     : (appWindow.connected ? "Połączono" : "Łączenie…"))
+                     ? appWindow.tr("unread_label")
+                     : (appWindow.connected ? appWindow.tr("connected") : appWindow.tr("connecting")))
         }
     }
 

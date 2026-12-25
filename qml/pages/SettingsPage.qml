@@ -16,44 +16,48 @@ Page {
             spacing: Theme.paddingMedium
 
             PageHeader {
-                title: "Ustawienia"
+                title: appWindow.tr("settings")
                 description: "FishWhatsApp v" + appWindow.appVersion
             }
 
-            SectionHeader { text: "Konto i połączenie" }
+            SectionHeader { text: appWindow.tr("section_account_connection") }
 
             DetailItem {
-                label: "Status"
-                value: appWindow.connected ? "Połączono" : (appWindow.statusText || "Rozłączono")
+                label: appWindow.tr("label_status")
+                value: appWindow.connected ? appWindow.tr("connected") : (appWindow.localizedStatus(appWindow.statusText) || appWindow.tr("disconnected"))
             }
             DetailItem {
                 label: "JID"
                 value: appWindow.selfJID || "—"
             }
             DetailItem {
-                label: "Nazwa"
+                label: appWindow.tr("label_name")
                 value: appWindow.selfName || "—"
             }
             DetailItem {
-                label: "Tożsamość klienta"
-                value: "Chrome / Linux (pl-PL)"
+                label: appWindow.tr("label_language")
+                value: appWindow.tr("language_auto_value", { locale: appWindow.clientLocale })
             }
             DetailItem {
-                label: "Silnik VoIP"
+                label: appWindow.tr("label_client_identity")
+                value: "Chrome / Linux (" + appWindow.clientLocale + ")"
+            }
+            DetailItem {
+                label: appWindow.tr("label_voip_engine")
                 value: appWindow.activeCall.hook_error
-                       ? ("Błąd: " + appWindow.activeCall.hook_error)
-                       : (appWindow.voipEnabled ? "meowcaller + MLow 16kHz (aktywny)" : "wyłączony (tryb bezpieczny czatu)")
+                       ? appWindow.tr("voip_error_fmt", { err: appWindow.activeCall.hook_error })
+                       : (appWindow.voipEnabled ? appWindow.tr("voip_active") : appWindow.tr("voip_disabled"))
             }
             DetailItem {
-                label: "Demon lokalny"
+                label: appWindow.tr("label_local_daemon")
                 value: appWindow.daemonUrl
             }
 
-            SectionHeader { text: "Bezpieczeństwo i VoIP" }
+            SectionHeader { text: appWindow.tr("section_security_voip") }
 
             TextSwitch {
-                text: "Obsługa połączeń VoIP (audio/wideo)"
-                description: "Wyłącz, jeśli chcesz używać wyłącznie czatu z minimalnym ryzykiem po stronie serwerów WhatsApp"
+                text: appWindow.tr("voip_switch_title")
+                description: appWindow.tr("voip_switch_desc")
                 checked: appWindow.voipEnabled
                 onClicked: {
                     appWindow.apiCall("set_voip_enabled", [checked], function(res) {
@@ -64,25 +68,25 @@ Page {
                 }
             }
 
-            SectionHeader { text: "Akcje" }
+            SectionHeader { text: appWindow.tr("section_actions") }
 
             Button {
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: "Synchronizuj kontakty i grupy"
+                text: appWindow.tr("sync_contacts_groups")
                 visible: appWindow.paired
                 onClicked: {
                     appWindow.apiCall("manual_sync", [], function() {
-                        infoNotice = "Rozpoczęto synchronizację kontaktów i grup"
+                        infoNotice = appWindow.tr("sync_started")
                     })
                 }
             }
 
             Button {
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: "Połącz ponownie"
+                text: appWindow.tr("reconnect")
                 onClicked: {
                     appWindow.apiCall("reconnect", [], function(res) {
-                        infoNotice = (res && res.ok) ? "Wysłano żądanie ponownego połączenia" : (res.error || "Błąd")
+                        infoNotice = (res && res.ok) ? appWindow.tr("reconnect_requested") : (res.error || appWindow.tr("error_generic"))
                     })
                 }
             }
@@ -90,17 +94,17 @@ Page {
             Button {
                 anchors.horizontalCenter: parent.horizontalCenter
                 visible: !appWindow.paired
-                text: "Otwórz ekran parowania (QR / Numer)"
+                text: appWindow.tr("open_pairing_screen")
                 onClicked: pageStack.push(Qt.resolvedUrl("PairingPage.qml"))
             }
 
             Button {
                 anchors.horizontalCenter: parent.horizontalCenter
                 visible: appWindow.paired
-                text: "Wyloguj i rozłącz urządzenie"
+                text: appWindow.tr("logout_unlink")
                 onClicked: {
                     appWindow.apiCall("logout", [], function() {
-                        infoNotice = "Wylogowano — możesz sparować ponownie"
+                        infoNotice = appWindow.tr("logged_out_notice")
                         pageStack.push(Qt.resolvedUrl("PairingPage.qml"))
                     })
                 }

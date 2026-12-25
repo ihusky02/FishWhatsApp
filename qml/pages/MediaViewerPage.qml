@@ -21,11 +21,11 @@ Page {
 
         PullDownMenu {
             MenuItem {
-                text: "Zapisz do galerii"
+                text: appWindow.tr("save_to_gallery")
                 onClicked: {
                     appWindow.apiCall("save_media_to_gallery", [mediaRelPath, mediaType], function(res) {
                         if (res && res.ok) {
-                            viewerPage.savedNotice = "Zapisano: " + res.path
+                            viewerPage.savedNotice = appWindow.tr("saved_path", { path: res.path })
                         }
                     })
                 }

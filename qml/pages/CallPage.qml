@@ -97,7 +97,7 @@ Page {
 
         Label {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: "🔒 Szyfrowane E2EE • " + (appWindow.activeCall.codec || "MLow 16kHz")
+            text: appWindow.tr("encrypted_e2ee", { codec: appWindow.activeCall.codec || "MLow 16kHz" })
             font.pixelSize: Theme.fontSizeTiny
             color: "#A5D6A7"
         }
@@ -124,7 +124,7 @@ Page {
 
         Label {
             anchors.horizontalCenter: parent.horizontalCenter
-            text: appWindow.activeCall.peer_name || appWindow.activeCall.peer_phone || "Połączenie WhatsApp"
+            text: appWindow.activeCall.peer_name || appWindow.activeCall.peer_phone || appWindow.tr("whatsapp_call")
             font.pixelSize: Theme.fontSizeExtraLarge
             font.bold: true
             color: "#FFFFFF"
@@ -145,7 +145,7 @@ Page {
             anchors.horizontalCenter: parent.horizontalCenter
             text: appWindow.activeCall.phase === "active"
                   ? Helpers.formatDuration(callPage.liveSeconds)
-                  : (Helpers.callPhaseLabel(appWindow.activeCall.phase, appWindow.activeCall.direction) +
+                  : (Helpers.callPhaseLabel(appWindow.uiLang, appWindow.activeCall.phase, appWindow.activeCall.direction) +
                      (appWindow.activeCall.end_reason ? (" (" + appWindow.activeCall.end_reason + ")") : ""))
             font.pixelSize: Theme.fontSizeMedium
             color: "#D1D7DB"
@@ -173,7 +173,7 @@ Page {
                 for (var i = 0; i < arr.length; i++) {
                     names.push(arr[i].name + (arr[i].hand_raised ? " ✋" : ""))
                 }
-                return "Uczestnicy (" + arr.length + "): " + names.join(", ")
+                return appWindow.tr("participants_list", { count: arr.length, names: names.join(", ") })
             }
         }
 
@@ -193,13 +193,13 @@ Page {
                 spacing: Theme.paddingMedium
                 Label {
                     anchors.verticalCenter: parent.verticalCenter
-                    text: "Rozmówca włączył kamerę"
+                    text: appWindow.tr("caller_enabled_camera")
                     font.pixelSize: Theme.fontSizeSmall
                     color: "#FFFFFF"
                 }
                 Button {
                     preferredWidth: Theme.buttonWidthExtraSmall
-                    text: "Włącz"
+                    text: appWindow.tr("turn_on")
                     onClicked: appWindow.apiCall("set_call_video", [true, true])
                 }
             }
@@ -268,7 +268,7 @@ Page {
                 }
                 Label {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: "Odrzuć"
+                    text: appWindow.tr("reject")
                     font.pixelSize: Theme.fontSizeSmall
                     color: "#FFFFFF"
                 }
@@ -289,7 +289,7 @@ Page {
                 }
                 Label {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: "Odbierz"
+                    text: appWindow.tr("answer")
                     font.pixelSize: Theme.fontSizeSmall
                     color: "#FFFFFF"
                 }
@@ -322,7 +322,7 @@ Page {
                     }
                     Label {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: appWindow.activeCall.muted ? "Wyciszono" : "Mikrofon"
+                        text: appWindow.activeCall.muted ? appWindow.tr("muted") : appWindow.tr("microphone")
                         font.pixelSize: Theme.fontSizeTiny
                         color: "#D1D7DB"
                     }
@@ -347,7 +347,7 @@ Page {
                     }
                     Label {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: appWindow.activeCall.audio_route === "speaker" ? "Głośnik" : "Słuchawka"
+                        text: appWindow.activeCall.audio_route === "speaker" ? appWindow.tr("speaker") : appWindow.tr("earpiece")
                         font.pixelSize: Theme.fontSizeTiny
                         color: "#D1D7DB"
                     }
@@ -369,7 +369,7 @@ Page {
                     }
                     Label {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: appWindow.activeCall.sending_video ? "Kamera ON" : "Wideo"
+                        text: appWindow.activeCall.sending_video ? appWindow.tr("camera_on") : appWindow.tr("video_btn")
                         font.pixelSize: Theme.fontSizeTiny
                         color: "#D1D7DB"
                     }
@@ -395,7 +395,7 @@ Page {
                     }
                     Label {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: "Reakcja"
+                        text: appWindow.tr("reaction_btn")
                         font.pixelSize: Theme.fontSizeTiny
                         color: "#D1D7DB"
                     }

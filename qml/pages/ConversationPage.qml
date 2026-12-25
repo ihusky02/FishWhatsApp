@@ -55,14 +55,14 @@ Page {
             return
         }
         if (isGroup) {
-            subtitleText = "Grupa WhatsApp"
+            subtitleText = appWindow.tr("whatsapp_group")
             return
         }
         var p = appWindow.presenceMap[chatJid]
         if (p && p.online) {
-            subtitleText = "online"
+            subtitleText = appWindow.tr("online")
         } else if (p && p.last_seen > 0) {
-            subtitleText = "ostatnio: " + Helpers.formatTime(p.last_seen)
+            subtitleText = appWindow.tr("last_seen", { time: Helpers.formatTime(p.last_seen) })
         } else if (chatPhone !== "") {
             subtitleText = chatPhone
         } else if (chatJid.indexOf("@s.whatsapp.net") > 0) {
@@ -327,7 +327,7 @@ Page {
                     Label {
                         text: convPage.subtitleText
                         font.pixelSize: Theme.fontSizeExtraSmall
-                        color: convPage.subtitleText === "online" || convPage.subtitleText.indexOf("pisze") >= 0 ? "#25D366" : Theme.secondaryColor
+                        color: convPage.subtitleText === appWindow.tr("online") || appWindow.typingTextFor(convPage.chatJid) !== "" ? "#25D366" : Theme.secondaryColor
                         truncationMode: TruncationMode.Fade
                         width: parent.width
                     }
@@ -375,19 +375,19 @@ Page {
 
         PullDownMenu {
             MenuItem {
-                text: "Załącz zdjęcie"
+                text: appWindow.tr("attach_photo")
                 onClicked: openPicker("image")
             }
             MenuItem {
-                text: "Załącz wideo"
+                text: appWindow.tr("attach_video")
                 onClicked: openPicker("video")
             }
             MenuItem {
-                text: "Załącz plik / dokument"
+                text: appWindow.tr("attach_file")
                 onClicked: openPicker("all")
             }
             MenuItem {
-                text: "Informacje o czacie"
+                text: appWindow.tr("chat_info")
                 onClicked: pageStack.push(Qt.resolvedUrl("ChatInfoPage.qml"), {
                     chatJid: convPage.chatJid,
                     chatName: convPage.chatName,
@@ -404,34 +404,34 @@ Page {
 
             menu: ContextMenu {
                 MenuItem {
-                    text: "Odpowiedz"
+                    text: appWindow.tr("reply")
                     onClicked: {
                         convPage.editingMsgId = ""
                         convPage.replyToId = model.id
-                        convPage.replyToSender = model.from_me ? "Ty" : model.sender_name
+                        convPage.replyToSender = model.from_me ? appWindow.tr("you") : model.sender_name
                         convPage.replyToText = model.body || model.caption || model.msg_type
                     }
                 }
                 MenuItem {
-                    text: "Reaguj 👍"
+                    text: appWindow.tr("react_thumbs")
                     onClicked: appWindow.apiCall("react_message", [convPage.chatJid, model.id, "👍"])
                 }
                 MenuItem {
-                    text: "Reaguj ❤️"
+                    text: appWindow.tr("react_heart")
                     onClicked: appWindow.apiCall("react_message", [convPage.chatJid, model.id, "❤️"])
                 }
                 MenuItem {
-                    text: "Reaguj 😂"
+                    text: appWindow.tr("react_laugh")
                     onClicked: appWindow.apiCall("react_message", [convPage.chatJid, model.id, "😂"])
                 }
                 MenuItem {
                     visible: model.body !== ""
-                    text: "Kopiuj tekst"
+                    text: appWindow.tr("copy_text")
                     onClicked: Clipboard.text = model.body
                 }
                 MenuItem {
                     visible: model.from_me && !model.deleted && model.msg_type === "text"
-                    text: "Edytuj"
+                    text: appWindow.tr("edit")
                     onClicked: {
                         convPage.replyToId = ""
                         convPage.editingMsgId = model.id
@@ -440,12 +440,12 @@ Page {
                 }
                 MenuItem {
                     visible: model.from_me && !model.deleted
-                    text: "Usuń dla wszystkich"
+                    text: appWindow.tr("delete_for_everyone")
                     onClicked: appWindow.apiCall("revoke_message", [convPage.chatJid, model.id])
                 }
                 MenuItem {
                     visible: model.media_downloaded && model.media_path !== ""
-                    text: "Zapisz do galerii / pobranych"
+                    text: appWindow.tr("save_to_gallery_downloads")
                     onClicked: appWindow.apiCall("save_media_to_gallery", [model.media_path, model.msg_type])
                 }
             }
@@ -513,7 +513,7 @@ Page {
                                 verticalCenter: parent.verticalCenter
                             }
                             Label {
-                                text: model.quote_sender || "Wiadomość"
+                                text: model.quote_sender || appWindow.tr("message_generic")
                                 font.pixelSize: Theme.fontSizeTiny
                                 font.bold: true
                                 color: "#25D366"
@@ -534,7 +534,7 @@ Page {
                     // Deleted message notice
                     Label {
                         visible: model.deleted
-                        text: "🚫 Wiadomość została usunięta"
+                        text: appWindow.tr("message_deleted")
                         font.italic: true
                         font.pixelSize: Theme.fontSizeSmall
                         color: Theme.secondaryColor
@@ -594,7 +594,7 @@ Page {
                         Column {
                             anchors.verticalCenter: parent.verticalCenter
                             Label {
-                                text: "🎤 Wiadomość głosowa"
+                                text: appWindow.tr("voice_message")
                                 font.pixelSize: Theme.fontSizeSmall
                                 color: Theme.primaryColor
                             }
@@ -611,8 +611,8 @@ Page {
                     Button {
                         visible: !model.deleted && ((model.msg_type === "video" || model.msg_type === "document") || (model.msg_type === "image" && !model.media_downloaded))
                         text: model.media_downloaded
-                              ? (model.msg_type === "video" ? "▶ Otwórz wideo" : ("📄 " + (model.media_name || "Zapisz plik")))
-                              : ("⬇ Pobierz " + (model.media_name || model.msg_type) + (model.media_size > 0 ? (" (" + Helpers.formatSize(model.media_size) + ")") : ""))
+                              ? (model.msg_type === "video" ? appWindow.tr("open_video") : ("📄 " + (model.media_name || appWindow.tr("save_file"))))
+                              : (appWindow.tr("download_prefix") + (model.media_name || model.msg_type) + (model.media_size > 0 ? (" (" + Helpers.formatSize(model.media_size) + ")") : ""))
                         onClicked: {
                             if (!model.media_downloaded) {
                                 appWindow.apiCall("download_media", [convPage.chatJid, model.id])
@@ -655,7 +655,7 @@ Page {
 
                     Label {
                         visible: model.edited && !model.deleted
-                        text: "edyt."
+                        text: appWindow.tr("edited_short")
                         font.pixelSize: Theme.fontSizeTiny
                         font.italic: true
                         color: Theme.rgba("#FFFFFF", 0.65)
@@ -732,13 +732,13 @@ Page {
                     width: parent.width - cancelBannerBtn.width - Theme.paddingSmall
                     anchors.verticalCenter: parent.verticalCenter
                     Label {
-                        text: convPage.editingMsgId !== "" ? "Edycja wiadomości" : ("Odpowiedź do: " + convPage.replyToSender)
+                        text: convPage.editingMsgId !== "" ? appWindow.tr("editing_message") : appWindow.tr("reply_to", { sender: convPage.replyToSender })
                         font.pixelSize: Theme.fontSizeTiny
                         font.bold: true
                         color: "#25D366"
                     }
                     Label {
-                        text: convPage.editingMsgId !== "" ? "Wpisz nową treść poniżej" : convPage.replyToText
+                        text: convPage.editingMsgId !== "" ? appWindow.tr("type_new_text_below") : convPage.replyToText
                         font.pixelSize: Theme.fontSizeExtraSmall
                         color: Theme.secondaryColor
                         width: parent.width
@@ -781,7 +781,7 @@ Page {
 
                 Label {
                     anchors.verticalCenter: parent.verticalCenter
-                    text: "● Nagrywanie głosówki  " + Helpers.formatDuration(convPage.recordSeconds)
+                    text: appWindow.tr("recording_voice", { dur: Helpers.formatDuration(convPage.recordSeconds) })
                     font.pixelSize: Theme.fontSizeMedium
                     font.bold: true
                     color: "#FFFFFF"
@@ -823,7 +823,7 @@ Page {
                 TextArea {
                     id: inputField
                     width: parent.width - attachBtn.width - sendOrMicBtn.width - 8
-                    placeholderText: "Wiadomość…"
+                    placeholderText: appWindow.tr("message_placeholder")
                     labelVisible: false
                     height: Math.min(Theme.itemSizeExtraLarge * 1.5, Math.max(Theme.itemSizeSmall, implicitHeight))
                     onTextChanged: {

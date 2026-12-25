@@ -39,7 +39,7 @@ Page {
             spacing: Theme.paddingMedium
 
             PageHeader {
-                title: isGroup ? "Informacje o grupie" : "Informacje o kontakcie"
+                title: isGroup ? appWindow.tr("group_info") : appWindow.tr("contact_info")
             }
 
             Rectangle {
@@ -67,7 +67,7 @@ Page {
             Label {
                 visible: text !== ""
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: isGroup ? "Grupa WhatsApp" : (chatPhone || (chatJid.indexOf("@s.whatsapp.net") > 0 ? Helpers.formatPhone(chatJid.split("@")[0]) : ""))
+                text: isGroup ? appWindow.tr("whatsapp_group") : (chatPhone || (chatJid.indexOf("@s.whatsapp.net") > 0 ? Helpers.formatPhone(chatJid.split("@")[0]) : ""))
                 font.pixelSize: Theme.fontSizeExtraSmall
                 color: Theme.secondaryColor
             }
@@ -87,12 +87,12 @@ Page {
                 spacing: Theme.paddingMedium
 
                 Button {
-                    text: "📞 Audio"
+                    text: appWindow.tr("btn_audio")
                     preferredWidth: Theme.buttonWidthSmall
                     onClicked: isGroup ? appWindow.startGroupCall(chatJid, false) : appWindow.startVoiceCall(chatJid)
                 }
                 Button {
-                    text: "📹 Wideo"
+                    text: appWindow.tr("btn_video")
                     preferredWidth: Theme.buttonWidthSmall
                     onClicked: isGroup ? appWindow.startGroupCall(chatJid, true) : appWindow.startVideoCall(chatJid)
                 }
@@ -100,7 +100,7 @@ Page {
 
             SectionHeader {
                 visible: isGroup
-                text: "Uczestnicy (" + partModel.count + ")"
+                text: appWindow.tr("participants_count", { count: partModel.count })
             }
 
             Repeater {

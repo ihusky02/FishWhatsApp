@@ -10,6 +10,12 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ## What's New
 
+### `v0.1.3` — Automatic System Language Detection & Full Bilingual UI (EN / PL)
+
+- **Automatic Sailfish OS locale detection across all layers:** FishWhatsApp now automatically detects the active Sailfish OS system language (`LC_ALL` / `LC_MESSAGES` / `LANG` / `LANGUAGE` → `~/.config/locale.conf` → `/etc/locale.conf` → `Qt.locale().name`) across the QML UI, PyOtherSide bridge, and Go background daemon (`daemon/locale.go`, covered by unit tests in `daemon/locale_test.go`).
+- **Complete English & Polish localization:** All screens (Chats, Conversation, VoIP Call, Statuses, Pairing, New Chat / Group, Chat Info, Media Viewer, File Picker, Settings, Cover Page), D-Bus incoming call notifications, chat list media previews, and bridge error messages now adapt automatically — displaying native Polish on `pl` systems and clean English on all other Sailfish OS locales.
+- **Dynamic WhatsApp client locale identity:** `harbour-fishwhatsappd` now reports the detected system ISO 639-1 language and ISO 3166-1 country (`LocaleLanguageIso6391` / `LocaleCountryIso31661Alpha2`) instead of a hardcoded `pl-PL` identity, and displays the active detected language in Settings.
+
 ### `v0.1.2` — Hardware Earpiece Mode (`communication` Profile) & Incoming Ringtone D-Bus Fix
 
 - **True hardware handset earpiece mode (fixes loud speakerphone-like volume during calls):** Switches `droid_card.primary` to the `communication` profile (`AUDIO_MODE_IN_COMMUNICATION`) during active VoIP calls and bounces `sink.primary_output` through `output-parking` when applying the target port (`output-earpiece`, `output-speaker`, or `output-bluetooth_sco`). On dual-amplifier droid-hal devices (such as Fairphone 5), this forces the audio HAL to load the quiet handset `Receiver` amplifier profile and power off the bottom loudspeaker instead of staying stuck in stereo `Music` mode. Restores the `default` profile and `output-speaker` automatically when the call ends.
@@ -43,12 +49,12 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ### Option 1: From GitHub Release (on-device, no Go required)
 
-Download `FishWhatsApp-v0.1.2.tar.gz` and `FishWhatsApp-v0.1.2.tar.gz.sha256` from the Releases page, verify the checksum, and install:
+Download `FishWhatsApp-v0.1.3.tar.gz` and `FishWhatsApp-v0.1.3.tar.gz.sha256` from the Releases page, verify the checksum, and install:
 
 ```bash
-sha256sum -c FishWhatsApp-v0.1.2.tar.gz.sha256
-tar -xzf FishWhatsApp-v0.1.2.tar.gz
-cd FishWhatsApp-v0.1.2
+sha256sum -c FishWhatsApp-v0.1.3.tar.gz.sha256
+tar -xzf FishWhatsApp-v0.1.3.tar.gz
+cd FishWhatsApp-v0.1.3
 devel-su ./install.sh --local
 ```
 
@@ -69,9 +75,9 @@ Updating preserves your paired WhatsApp session, chat history, contacts, call lo
 3. Verify the checksum and run the local installer:
 
 ```bash
-sha256sum -c FishWhatsApp-v0.1.2.tar.gz.sha256
-tar -xzf FishWhatsApp-v0.1.2.tar.gz
-cd FishWhatsApp-v0.1.2
+sha256sum -c FishWhatsApp-v0.1.3.tar.gz.sha256
+tar -xzf FishWhatsApp-v0.1.3.tar.gz
+cd FishWhatsApp-v0.1.3
 devel-su ./install.sh --local
 ```
 

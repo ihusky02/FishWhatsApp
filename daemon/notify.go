@@ -96,9 +96,9 @@ func (n *Notifier) NotifyMessage(chatJID, title, body string) {
 
 func (n *Notifier) NotifyIncomingCall(callerName string, isVideo bool) {
 	conn := n.ensureConn()
-	kind := "Połączenie głosowe WhatsApp"
+	kind := trDaemon("incoming_voice_call")
 	if isVideo {
-		kind = "Połączenie wideo WhatsApp"
+		kind = trDaemon("incoming_video_call")
 	}
 
 	if conn != nil {

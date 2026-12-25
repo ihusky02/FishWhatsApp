@@ -17,11 +17,11 @@ Page {
 
         PullDownMenu {
             MenuItem {
-                text: "Odśwież kod QR"
+                text: appWindow.tr("refresh_qr")
                 onClicked: appWindow.apiCall("start_qr", [])
             }
             MenuItem {
-                text: "Ustawienia"
+                text: appWindow.tr("settings")
                 onClicked: pageStack.push(Qt.resolvedUrl("SettingsPage.qml"))
             }
         }
@@ -32,7 +32,7 @@ Page {
             spacing: Theme.paddingMedium
 
             PageHeader {
-                title: "Połącz WhatsApp"
+                title: appWindow.tr("connect_whatsapp")
                 description: "FishWhatsApp • Linked Device"
             }
 
@@ -42,7 +42,7 @@ Page {
                 spacing: Theme.paddingMedium
 
                 Button {
-                    text: "Kod QR"
+                    text: appWindow.tr("qr_code")
                     preferredWidth: (pairingPage.width - Theme.horizontalPageMargin * 2 - Theme.paddingMedium) / 2
                     highlighted: !usePhoneMode
                     onClicked: {
@@ -51,7 +51,7 @@ Page {
                     }
                 }
                 Button {
-                    text: "Numer telefonu"
+                    text: appWindow.tr("phone_number")
                     preferredWidth: (pairingPage.width - Theme.horizontalPageMargin * 2 - Theme.paddingMedium) / 2
                     highlighted: usePhoneMode
                     onClicked: usePhoneMode = true
@@ -70,7 +70,7 @@ Page {
                     wrapMode: Text.Wrap
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.secondaryColor
-                    text: "Otwórz WhatsApp na głównym telefonie → Ustawienia → Połączone urządzenia → Połącz urządzenie i zeskanuj poniższy kod:"
+                    text: appWindow.tr("qr_instructions")
                 }
 
                 Rectangle {
@@ -97,7 +97,7 @@ Page {
 
                 Button {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: "Wygeneruj nowy kod QR"
+                    text: appWindow.tr("generate_new_qr")
                     onClicked: appWindow.apiCall("start_qr", [])
                 }
             }
@@ -114,20 +114,20 @@ Page {
                     wrapMode: Text.Wrap
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.secondaryColor
-                    text: "Podaj swój numer z kierunkowym (np. 48600123456). Następnie w WhatsApp wybierz: Połączone urządzenia → Połącz urządzenie → Połącz za pomocą numeru telefonu i wpisz 8-znakowy kod:"
+                    text: appWindow.tr("phone_instructions")
                 }
 
                 TextField {
                     id: phoneField
                     width: parent.width
-                    label: "Numer telefonu z kierunkowym"
+                    label: appWindow.tr("phone_with_country")
                     placeholderText: "48600123456"
                     inputMethodHints: Qt.ImhDialableCharactersOnly
                 }
 
                 Button {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: requestingCode ? "Generowanie…" : "Pobierz 8-znakowy kod"
+                    text: requestingCode ? appWindow.tr("generating") : appWindow.tr("get_8char_code")
                     enabled: !requestingCode && phoneField.text.trim().length >= 7
                     onClicked: {
                         requestingCode = true
@@ -137,7 +137,7 @@ Page {
                             if (res && res.ok && res.code) {
                                 appWindow.pairingCode = res.code
                             } else {
-                                errorText = (res && res.error) ? res.error : "Nie udało się pobrać kodu"
+                                errorText = (res && res.error) ? res.error : appWindow.tr("code_fetch_failed")
                             }
                         })
                     }
@@ -172,7 +172,7 @@ Page {
                 horizontalAlignment: Text.AlignHCenter
                 font.pixelSize: Theme.fontSizeExtraSmall
                 color: (errorText || appWindow.lastError) ? "#FF6E6E" : Theme.secondaryHighlightColor
-                text: errorText || appWindow.lastError || ("Status: " + appWindow.statusText)
+                text: errorText || appWindow.lastError || appWindow.tr("status_prefix", { status: appWindow.localizedStatus(appWindow.statusText) })
             }
         }
     }

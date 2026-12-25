@@ -144,11 +144,11 @@ Page {
 
         PullDownMenu {
             MenuItem {
-                text: "Ustawienia"
+                text: appWindow.tr("settings")
                 onClicked: pageStack.push(Qt.resolvedUrl("SettingsPage.qml"))
             }
             MenuItem {
-                text: showArchived ? "Pokaż aktywne czaty" : "Pokaż archiwum"
+                text: showArchived ? appWindow.tr("show_active_chats") : appWindow.tr("show_archive")
                 onClicked: {
                     showArchived = !showArchived
                     currentTab = 0
@@ -156,16 +156,16 @@ Page {
                 }
             }
             MenuItem {
-                text: "Parowanie / QR"
+                text: appWindow.tr("pairing_qr")
                 visible: !appWindow.paired
                 onClicked: pageStack.push(Qt.resolvedUrl("PairingPage.qml"))
             }
             MenuItem {
-                text: "Nowy czat / Nowa grupa"
+                text: appWindow.tr("new_chat_or_group")
                 onClicked: pageStack.push(Qt.resolvedUrl("NewChatPage.qml"))
             }
             MenuItem {
-                text: "Odśwież"
+                text: appWindow.tr("refresh")
                 onClicked: refreshAll()
             }
         }
@@ -192,10 +192,10 @@ Page {
                     spacing: Theme.paddingMedium
                     Label {
                         text: (appWindow.activeCall.is_video ? "📹 " : "📞 ") +
-                              (appWindow.activeCall.peer_name || "Połączenie") + " • " +
+                              (appWindow.activeCall.peer_name || appWindow.tr("call_generic")) + " • " +
                               (appWindow.activeCall.phase === "active"
                                ? Helpers.formatDuration(appWindow.activeCall.duration_sec)
-                               : Helpers.callPhaseLabel(appWindow.activeCall.phase, appWindow.activeCall.direction))
+                               : Helpers.callPhaseLabel(appWindow.uiLang, appWindow.activeCall.phase, appWindow.activeCall.direction))
                         font.pixelSize: Theme.fontSizeSmall
                         font.bold: true
                         color: "#FFFFFF"
@@ -204,22 +204,22 @@ Page {
             }
 
             PageHeader {
-                title: showArchived ? "Archiwum" : "FishWhatsApp"
+                title: showArchived ? appWindow.tr("archive") : "FishWhatsApp"
                 description: appWindow.connected
-                             ? (appWindow.selfName ? ("Połączono • " + appWindow.selfName) : "Połączono z WhatsApp")
-                             : (appWindow.paired ? "Łączenie…" : "Niesparowano")
+                             ? (appWindow.selfName ? appWindow.tr("connected_as", { name: appWindow.selfName }) : appWindow.tr("connected_to_wa"))
+                             : (appWindow.paired ? appWindow.tr("connecting") : appWindow.tr("not_paired"))
             }
 
-            // Segmented tabs: Czaty | Statusy | Połączenia
+            // Segmented tabs: Chats | Statuses | Calls
             Row {
                 width: parent.width
                 height: Theme.itemSizeSmall
 
                 Repeater {
                     model: [
-                        { label: "Czaty", idx: 0 },
-                        { label: "Statusy", idx: 1 },
-                        { label: "Połączenia", idx: 2 }
+                        { key: "tab_chats", idx: 0 },
+                        { key: "tab_statuses", idx: 1 },
+                        { key: "tab_calls", idx: 2 }
                     ]
                     BackgroundItem {
                         width: topArea.width / 3
@@ -234,8 +234,8 @@ Page {
                         Label {
                             anchors.centerIn: parent
                             text: modelData.idx === 0 && appWindow.totalUnread > 0
-                                  ? (modelData.label + " (" + appWindow.totalUnread + ")")
-                                  : modelData.label
+                                  ? (appWindow.tr(modelData.key) + " (" + appWindow.totalUnread + ")")
+                                  : appWindow.tr(modelData.key)
                             font.pixelSize: Theme.fontSizeSmall
                             font.bold: mainPage.currentTab === modelData.idx
                             color: mainPage.currentTab === modelData.idx ? "#25D366" : Theme.secondaryColor
@@ -257,7 +257,7 @@ Page {
             SearchField {
                 visible: currentTab === 0
                 width: parent.width
-                placeholderText: "Szukaj czatów…"
+                placeholderText: appWindow.tr("search_chats")
                 onTextChanged: {
                     searchQuery = text
                     searchDebounce.restart()
@@ -281,8 +281,8 @@ Page {
 
             ViewPlaceholder {
                 enabled: chatsModel.count === 0
-                text: appWindow.paired ? (showArchived ? "Brak zarchiwizowanych czatów" : "Brak czatów") : "Połącz konto WhatsApp"
-                hintText: appWindow.paired ? "Pociągnij w dół, aby rozpocząć nowy czat" : "Pociągnij w dół → Parowanie / QR"
+                text: appWindow.paired ? (showArchived ? appWindow.tr("no_archived_chats") : appWindow.tr("no_chats")) : appWindow.tr("connect_wa_account")
+                hintText: appWindow.paired ? appWindow.tr("pull_down_new_chat") : appWindow.tr("pull_down_pairing")
             }
 
             delegate: ListItem {
@@ -302,31 +302,31 @@ Page {
 
                 menu: ContextMenu {
                     MenuItem {
-                        text: "Zadzwoń (Audio)"
+                        text: appWindow.tr("call_audio")
                         onClicked: model.is_group ? appWindow.startGroupCall(model.jid, false) : appWindow.startVoiceCall(model.jid)
                     }
                     MenuItem {
-                        text: "Zadzwoń (Wideo)"
+                        text: appWindow.tr("call_video")
                         onClicked: model.is_group ? appWindow.startGroupCall(model.jid, true) : appWindow.startVideoCall(model.jid)
                     }
                     MenuItem {
-                        text: model.pinned ? "Odepnij" : "Przypnij"
+                        text: model.pinned ? appWindow.tr("unpin") : appWindow.tr("pin")
                         onClicked: appWindow.apiCall("set_chat_flags", [model.jid, null, !model.pinned, null], function() { refreshChats() })
                     }
                     MenuItem {
-                        text: model.muted_until > (Date.now() / 1000) ? "Włącz powiadomienia" : "Wycisz (8 godz.)"
+                        text: model.muted_until > (Date.now() / 1000) ? appWindow.tr("enable_notifications") : appWindow.tr("mute_8h")
                         onClicked: {
                             var muted = model.muted_until > (Date.now() / 1000) ? 0 : Math.floor(Date.now() / 1000) + 28800
                             appWindow.apiCall("set_chat_flags", [model.jid, null, null, muted], function() { refreshChats() })
                         }
                     }
                     MenuItem {
-                        text: model.archived ? "Przywróć z archiwum" : "Archiwizuj"
+                        text: model.archived ? appWindow.tr("unarchive") : appWindow.tr("archive_action")
                         onClicked: appWindow.apiCall("set_chat_flags", [model.jid, !model.archived, null, null], function() { refreshChats() })
                     }
                     MenuItem {
                         visible: model.unread_count > 0
-                        text: "Oznacz jako przeczytane"
+                        text: appWindow.tr("mark_as_read")
                         onClicked: appWindow.apiCall("mark_read", [model.jid], function() { refreshChats() })
                     }
                 }
@@ -394,7 +394,7 @@ Page {
                         property string typingStr: mainPage.typingRev >= 0 ? appWindow.typingTextFor(model.jid) : ""
                         text: typingStr !== ""
                               ? typingStr
-                              : ((model.last_msg_from_me ? "Ty: " : "") + (model.last_msg_text || ""))
+                              : ((model.last_msg_from_me ? appWindow.tr("you_prefix") : "") + (model.last_msg_text || ""))
                         font.pixelSize: Theme.fontSizeSmall
                         font.italic: typingStr !== ""
                         color: typingStr !== "" ? "#25D366" : Theme.secondaryColor
@@ -496,12 +496,12 @@ Page {
                     Column {
                         anchors.verticalCenter: parent.verticalCenter
                         Label {
-                            text: "Dodaj mój status"
+                            text: appWindow.tr("add_my_status")
                             font.pixelSize: Theme.fontSizeMedium
                             font.bold: true
                         }
                         Label {
-                            text: "Tekst lub zdjęcie (24h)"
+                            text: appWindow.tr("text_or_photo_24h")
                             font.pixelSize: Theme.fontSizeExtraSmall
                             color: Theme.secondaryColor
                         }
@@ -511,8 +511,8 @@ Page {
 
             ViewPlaceholder {
                 enabled: statusesModel.count === 0
-                text: "Brak nowych statusów"
-                hintText: "Statusy z ostatnich 24 godzin pojawią się tutaj"
+                text: appWindow.tr("no_new_statuses")
+                hintText: appWindow.tr("statuses_24h_hint")
             }
 
             delegate: BackgroundItem {
@@ -573,7 +573,7 @@ Page {
                             width: parent.width
                         }
                         Label {
-                            text: Helpers.formatTime(model.timestamp) + " • " + (model.body || model.caption || (model.msg_type === "image" ? "📷 Zdjęcie" : "🎥 Wideo"))
+                            text: Helpers.formatTime(model.timestamp) + " • " + (model.body || model.caption || (model.msg_type === "image" ? appWindow.tr("photo_badge") : appWindow.tr("video_badge")))
                             font.pixelSize: Theme.fontSizeExtraSmall
                             color: Theme.secondaryColor
                             truncationMode: TruncationMode.Fade
@@ -627,12 +627,12 @@ Page {
                     Column {
                         anchors.verticalCenter: parent.verticalCenter
                         Label {
-                            text: "Nowe połączenie VoIP"
+                            text: appWindow.tr("new_voip_call")
                             font.pixelSize: Theme.fontSizeMedium
                             font.bold: true
                         }
                         Label {
-                            text: "Wybierz kontakt lub numer (Audio / Wideo)"
+                            text: appWindow.tr("select_contact_or_number")
                             font.pixelSize: Theme.fontSizeExtraSmall
                             color: Theme.secondaryColor
                         }
@@ -642,8 +642,8 @@ Page {
 
             ViewPlaceholder {
                 enabled: callsModel.count === 0
-                text: "Brak historii połączeń"
-                hintText: "Rozmowy audio i wideo WhatsApp (MLow) pojawią się tutaj"
+                text: appWindow.tr("no_call_history")
+                hintText: appWindow.tr("call_history_hint")
             }
 
             delegate: ListItem {
@@ -680,7 +680,7 @@ Page {
                         anchors.verticalCenter: parent.verticalCenter
                         width: parent.width - Theme.iconSizeMedium - Theme.paddingMedium
                         Label {
-                            text: model.peer_name || model.peer_phone || "Połączenie WhatsApp"
+                            text: model.peer_name || model.peer_phone || appWindow.tr("whatsapp_call")
                             font.pixelSize: Theme.fontSizeMedium
                             color: model.status === "missed" ? "#FF6E6E" : Theme.primaryColor
                             truncationMode: TruncationMode.Fade
@@ -688,7 +688,7 @@ Page {
                         }
                         Label {
                             text: (model.direction === "incoming" ? "↙ " : "↗ ") +
-                                  (model.is_video ? "Wideo • " : "Audio • ") +
+                                  (model.is_video ? (appWindow.tr("video_short") + " • ") : (appWindow.tr("audio_short") + " • ")) +
                                   Helpers.formatTime(model.started_at) +
                                   (model.duration_sec > 0 ? (" (" + Helpers.formatDuration(model.duration_sec) + ")") : (" • " + model.status))
                             font.pixelSize: Theme.fontSizeExtraSmall

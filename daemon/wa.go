@@ -53,8 +53,9 @@ type ConnectionState struct {
 	StatusText  string `json:"status_text"`
 	TotalUnread int    `json:"total_unread"`
 	LastError   string `json:"last_error"`
-	VoIPEnabled bool   `json:"voip_enabled"`
-	AppActive   bool   `json:"app_active"`
+	VoIPEnabled  bool   `json:"voip_enabled"`
+	AppActive    bool   `json:"app_active"`
+	ClientLocale string `json:"client_locale"`
 }
 
 type WAManager struct {
@@ -96,9 +97,10 @@ func configureClientIdentity() {
 		Tertiary:  proto.Uint32(0),
 	}
 	if wastore.BaseClientPayload != nil && wastore.BaseClientPayload.UserAgent != nil {
+		lang, country, _ := DetectSystemLocale()
 		wastore.BaseClientPayload.UserAgent.OsVersion = proto.String("6.1")
-		wastore.BaseClientPayload.UserAgent.LocaleLanguageIso6391 = proto.String("pl")
-		wastore.BaseClientPayload.UserAgent.LocaleCountryIso31661Alpha2 = proto.String("PL")
+		wastore.BaseClientPayload.UserAgent.LocaleLanguageIso6391 = proto.String(lang)
+		wastore.BaseClientPayload.UserAgent.LocaleCountryIso31661Alpha2 = proto.String(country)
 	}
 }
 
@@ -211,18 +213,20 @@ func (m *WAManager) State() ConnectionState {
 		selfJID = m.cli.Store.ID.ToNonAD().String()
 		selfName = m.cli.Store.PushName
 	}
+	_, _, bcp47 := DetectSystemLocale()
 	return ConnectionState{
-		Paired:      paired,
-		Connected:   m.connected,
-		SelfJID:     selfJID,
-		SelfName:    selfName,
-		QRCode:      m.qrCode,
-		PairingCode: m.pairingCode,
-		StatusText:  m.statusText,
-		TotalUnread: m.store.TotalUnread(),
-		LastError:   m.lastError,
-		VoIPEnabled: m.voip.IsEnabled(),
-		AppActive:   m.appActive,
+		Paired:       paired,
+		Connected:    m.connected,
+		SelfJID:      selfJID,
+		SelfName:     selfName,
+		QRCode:       m.qrCode,
+		PairingCode:  m.pairingCode,
+		StatusText:   m.statusText,
+		TotalUnread:  m.store.TotalUnread(),
+		LastError:    m.lastError,
+		VoIPEnabled:  m.voip.IsEnabled(),
+		AppActive:    m.appActive,
+		ClientLocale: bcp47,
 	}
 }
 
@@ -433,7 +437,7 @@ func (m *WAManager) handleEvent(raw any) {
 		m.mu.Lock()
 		m.connected = false
 		m.statusText = "stream_replaced"
-		m.lastError = "Sesja przejęta — użyj Połącz ponownie, jeśli to błąd"
+		m.lastError = trDaemon("stream_replaced")
 		m.mu.Unlock()
 		m.emitState()
 
@@ -1279,22 +1283,22 @@ func extractPlainText(raw *waE2E.Message) string {
 		if im.GetCaption() != "" {
 			return "📷 " + im.GetCaption()
 		}
-		return "📷 Zdjęcie"
+		return trDaemon("preview_photo")
 	}
 	if vm := raw.GetVideoMessage(); vm != nil {
 		if vm.GetCaption() != "" {
 			return "🎥 " + vm.GetCaption()
 		}
-		return "🎥 Wideo"
+		return trDaemon("preview_video")
 	}
 	if raw.GetAudioMessage() != nil {
-		return "🎤 Wiadomość głosowa"
+		return trDaemon("preview_voice")
 	}
 	if dm := raw.GetDocumentMessage(); dm != nil {
 		return "📄 " + dm.GetFileName()
 	}
 	if raw.GetStickerMessage() != nil {
-		return "✨ Naklejka"
+		return trDaemon("preview_sticker")
 	}
 	return ""
 }

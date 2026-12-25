@@ -51,7 +51,7 @@ Page {
                 var c = list[i]
                 var fmtPhone = Helpers.formatPhone(c.phone || (c.jid && c.jid.indexOf("@s.whatsapp.net") > 0 ? c.jid.split("@")[0] : ""))
                 var uname = c.username ? ("@" + c.username.replace(/^@/, "")) : ""
-                var display = c.full_name || c.business_name || c.push_name || uname || fmtPhone || "Kontakt WhatsApp"
+                var display = c.full_name || c.business_name || c.push_name || uname || fmtPhone || appWindow.tr("whatsapp_contact")
                 var sub = (fmtPhone && fmtPhone !== display) ? fmtPhone : ((uname && uname !== display) ? uname : "")
                 items.push({
                     jid: c.jid,
@@ -88,7 +88,7 @@ Page {
         spacing: Theme.paddingSmall
 
         PageHeader {
-            title: dialMode ? "Nowe połączenie VoIP" : (groupMode ? "Nowa grupa" : "Nowy czat")
+            title: dialMode ? appWindow.tr("new_voip_call") : (groupMode ? appWindow.tr("new_group") : appWindow.tr("new_chat"))
         }
 
         Row {
@@ -96,13 +96,13 @@ Page {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: Theme.paddingMedium
             Button {
-                text: "Czat 1:1"
+                text: appWindow.tr("chat_1on1")
                 highlighted: !groupMode
                 preferredWidth: Theme.buttonWidthSmall
                 onClicked: groupMode = false
             }
             Button {
-                text: "Nowa grupa"
+                text: appWindow.tr("new_group")
                 highlighted: groupMode
                 preferredWidth: Theme.buttonWidthSmall
                 onClicked: groupMode = true
@@ -118,7 +118,7 @@ Page {
             TextField {
                 id: directPhoneField
                 width: parent.width
-                label: "Numer telefonu (z kierunkowym, np. 48600123456)"
+                label: appWindow.tr("phone_number_hint")
                 placeholderText: "+48…"
                 inputMethodHints: Qt.ImhDialableCharactersOnly
                 EnterKey.onClicked: focus = false
@@ -129,7 +129,7 @@ Page {
                 spacing: Theme.paddingMedium
                 Button {
                     visible: !dialMode
-                    text: "Otwórz czat"
+                    text: appWindow.tr("open_chat")
                     enabled: directPhoneField.text.trim().length >= 6
                     onClicked: {
                         var digits = directPhoneField.text.replace(/[^0-9]/g, "")
@@ -144,13 +144,13 @@ Page {
                     }
                 }
                 Button {
-                    text: "📞 Audio"
+                    text: appWindow.tr("btn_audio")
                     preferredWidth: Theme.buttonWidthExtraSmall
                     enabled: directPhoneField.text.trim().length >= 6
                     onClicked: appWindow.startVoiceCall(directPhoneField.text.trim())
                 }
                 Button {
-                    text: "📹 Wideo"
+                    text: appWindow.tr("btn_video")
                     preferredWidth: Theme.buttonWidthExtraSmall
                     enabled: directPhoneField.text.trim().length >= 6
                     onClicked: appWindow.startVideoCall(directPhoneField.text.trim())
@@ -167,15 +167,15 @@ Page {
             TextField {
                 id: groupNameField
                 width: parent.width
-                label: "Nazwa grupy (maks. 25 znaków)"
-                placeholderText: "Rodzina / Projekt…"
+                label: appWindow.tr("group_name_label")
+                placeholderText: appWindow.tr("group_name_placeholder")
                 maximumLength: 25
                 EnterKey.onClicked: focus = false
             }
 
             Button {
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: "Utwórz grupę (" + selectedJids.length + ")"
+                text: appWindow.tr("create_group_count", { count: selectedJids.length })
                 enabled: groupNameField.text.trim().length > 0 && selectedJids.length > 0
                 onClicked: {
                     appWindow.apiCall("create_group", [groupNameField.text.trim(), selectedJids], function(res) {
@@ -193,13 +193,13 @@ Page {
 
         SectionHeader {
             visible: !contactSearchField.activeFocus && query.length === 0
-            text: "Kontakty WhatsApp"
+            text: appWindow.tr("whatsapp_contacts")
         }
 
         SearchField {
             id: contactSearchField
             width: parent.width
-            placeholderText: "Szukaj kontaktu…"
+            placeholderText: appWindow.tr("search_contact")
             EnterKey.onClicked: focus = false
             onTextChanged: {
                 query = text

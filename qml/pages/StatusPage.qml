@@ -84,13 +84,13 @@ Page {
             width: parent.width
             spacing: Theme.paddingMedium
 
-            PageHeader { title: "Nowy status WhatsApp" }
+            PageHeader { title: appWindow.tr("new_wa_status") }
 
             TextArea {
                 id: statusInput
                 width: parent.width
-                label: "Treść statusu lub podpis do zdjęcia"
-                placeholderText: "Co u Ciebie słychać?"
+                label: appWindow.tr("status_text_label")
+                placeholderText: appWindow.tr("status_placeholder")
             }
 
             Row {
@@ -115,7 +115,7 @@ Page {
 
             Button {
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: selectedImagePath ? "Zmień zdjęcie" : "Dodaj zdjęcie (opcjonalnie)"
+                text: selectedImagePath ? appWindow.tr("change_photo") : appWindow.tr("add_photo_optional")
                 onClicked: {
                     var p = pageStack.push(Qt.resolvedUrl("SafeFilePickerPage.qml"), { mode: "image" })
                     p.fileSelected.connect(function(fp) { statusPage.selectedImagePath = fp })
@@ -129,12 +129,12 @@ Page {
                 wrapMode: Text.Wrap
                 font.pixelSize: Theme.fontSizeExtraSmall
                 color: "#25D366"
-                text: "Wybrane zdjęcie: " + selectedImagePath
+                text: appWindow.tr("selected_photo", { path: selectedImagePath })
             }
 
             Button {
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: posting ? "Publikowanie…" : "Opublikuj status"
+                text: posting ? appWindow.tr("publishing") : appWindow.tr("publish_status")
                 enabled: !posting && (statusInput.text.trim() !== "" || selectedImagePath !== "")
                 onClicked: {
                     posting = true

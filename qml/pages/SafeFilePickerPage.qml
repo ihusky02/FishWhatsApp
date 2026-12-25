@@ -34,26 +34,26 @@ Page {
 
         PullDownMenu {
             MenuItem {
-                text: "Zdjęcia (~/Pictures)"
+                text: appWindow.tr("pictures_dir")
                 onClicked: loadDir("~/Pictures")
             }
             MenuItem {
-                text: "Pobrane (~/Downloads)"
+                text: appWindow.tr("downloads_dir")
                 onClicked: loadDir("~/Downloads")
             }
             MenuItem {
-                text: "Katalog domowy (~)"
+                text: appWindow.tr("home_dir")
                 onClicked: loadDir("~")
             }
             MenuItem {
                 visible: parentPath !== ""
-                text: "Katalog wyżej (..)"
+                text: appWindow.tr("parent_dir")
                 onClicked: loadDir(parentPath)
             }
         }
 
         header: PageHeader {
-            title: mode === "image" ? "Wybierz zdjęcie" : (mode === "video" ? "Wybierz wideo" : "Wybierz plik")
+            title: mode === "image" ? appWindow.tr("choose_photo") : (mode === "video" ? appWindow.tr("choose_video") : appWindow.tr("choose_file"))
             description: currentPath
         }
 

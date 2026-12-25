@@ -8,9 +8,19 @@ import "cover"
 ApplicationWindow {
     id: appWindow
 
-    property string appVersion: "0.1.2"
+    property string appVersion: "0.1.3"
+    property string uiLang: Helpers.normalizeLang(Qt.locale().name)
+    property string clientLocale: uiLang === "pl" ? "pl-PL" : "en-US"
     property string daemonUrl: "http://127.0.0.1:18745"
     property string dataDir: "/home/defaultuser/.local/share/harbour-fishwhatsapp"
+
+    function tr(key, vars) {
+        return Helpers.tr(uiLang, key, vars)
+    }
+
+    function localizedStatus(raw) {
+        return Helpers.statusTextLabel(uiLang, raw)
+    }
 
     property bool bridgeReady: false
     property bool paired: false
@@ -20,7 +30,7 @@ ApplicationWindow {
     property string qrCode: ""
     property int qrSeq: 0
     property string pairingCode: ""
-    property string statusText: "Uruchamianie demona…"
+    property string statusText: Helpers.tr(uiLang, "starting_daemon")
     property string lastError: ""
     property int totalUnread: 0
     property bool voipEnabled: true
@@ -98,11 +108,15 @@ ApplicationWindow {
                 })
                 call("fishwhatsapp_bridge.init_bridge", [], function(res) {
                     appWindow.bridgeReady = true
+                    if (res && res.locale) {
+                        if (res.locale.lang) appWindow.uiLang = Helpers.normalizeLang(res.locale.lang)
+                        if (res.locale.bcp47) appWindow.clientLocale = res.locale.bcp47
+                    }
                     if (res && res.state) {
                         appWindow.applyState(res.state)
                     } else if (res && res.error) {
                         appWindow.lastError = res.error
-                        appWindow.statusText = "Błąd demona"
+                        appWindow.statusText = appWindow.tr("daemon_error")
                     }
                     if (res && res.call) {
                         appWindow.applyCall(res.call)
@@ -151,6 +165,9 @@ ApplicationWindow {
         if (st.voip_enabled !== undefined) {
             voipEnabled = !!st.voip_enabled
         }
+        if (st.client_locale) {
+            clientLocale = String(st.client_locale)
+        }
         if (qrCode !== "") {
             qrSeq += 1
         }
@@ -190,7 +207,7 @@ ApplicationWindow {
                 applyCall(res.call)
                 openCallPage()
             } else {
-                showError((res && res.error) ? ("Błąd połączenia: " + res.error) : "Nie udało się rozpocząć połączenia")
+                showError((res && res.error) ? tr("call_error", { err: res.error }) : tr("call_start_failed"))
             }
         })
     }
@@ -201,7 +218,7 @@ ApplicationWindow {
                 applyCall(res.call)
                 openCallPage()
             } else {
-                showError((res && res.error) ? ("Błąd połączenia wideo: " + res.error) : "Nie udało się rozpocząć połączenia wideo")
+                showError((res && res.error) ? tr("video_call_error", { err: res.error }) : tr("video_call_start_failed"))
             }
         })
     }
@@ -212,7 +229,7 @@ ApplicationWindow {
                 applyCall(res.call)
                 openCallPage()
             } else {
-                showError((res && res.error) ? ("Błąd połączenia grupowego: " + res.error) : "Nie udało się rozpocząć połączenia grupowego")
+                showError((res && res.error) ? tr("group_call_error", { err: res.error }) : tr("group_call_start_failed"))
             }
         })
     }
@@ -270,10 +287,10 @@ ApplicationWindow {
         var info = typingMap[chatJid]
         if (!info) return ""
         if (info.state === "recording") {
-            return "nagrywa głosówkę…"
+            return tr("typing_recording")
         }
         if (info.state === "composing") {
-            return "pisze…"
+            return tr("typing_composing")
         }
         return ""
     }

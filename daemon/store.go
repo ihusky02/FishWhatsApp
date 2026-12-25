@@ -835,32 +835,32 @@ func (s *AppStore) UpsertMessage(m Message, incrementUnread bool) error {
 
 func messagePreview(m Message) string {
 	if m.Deleted {
-		return "Wiadomość usunięta"
+		return trDaemon("msg_deleted")
 	}
 	switch m.MsgType {
 	case "image":
 		if m.Caption != "" {
 			return "📷 " + m.Caption
 		}
-		return "📷 Zdjęcie"
+		return trDaemon("preview_photo")
 	case "video":
 		if m.Caption != "" {
 			return "🎥 " + m.Caption
 		}
-		return "🎥 Wideo"
+		return trDaemon("preview_video")
 	case "audio":
-		return "🎤 Wiadomość głosowa"
+		return trDaemon("preview_voice")
 	case "document":
 		if m.MediaName != "" {
 			return "📄 " + m.MediaName
 		}
-		return "📄 Dokument"
+		return trDaemon("preview_document")
 	case "sticker":
-		return "✨ Naklejka"
+		return trDaemon("preview_sticker")
 	case "location":
-		return "📍 Lokalizacja"
+		return trDaemon("preview_location")
 	case "contact":
-		return "👤 Kontakt"
+		return trDaemon("preview_contact")
 	case "poll":
 		return "📊 " + m.Body
 	default:
@@ -1027,7 +1027,7 @@ func (s *AppStore) MarkMessageDeleted(chatJID, id string) error {
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`UPDATE messages SET deleted = 1, body = '', caption = '', media_path = '' WHERE chat_jid = ? AND id = ?`, chatJID, id)
 	if err == nil {
-		_, _ = s.db.Exec(`UPDATE chats SET last_msg_text = 'Wiadomość usunięta' WHERE jid = ? AND last_msg_id = ?`, chatJID, id)
+		_, _ = s.db.Exec(`UPDATE chats SET last_msg_text = ? WHERE jid = ? AND last_msg_id = ?`, trDaemon("msg_deleted"), chatJID, id)
 	}
 	return err
 }
