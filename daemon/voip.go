@@ -1,0 +1,1184 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	whatsmeow "github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/types"
+	"github.com/purpshell/meowcaller"
+	"github.com/rs/zerolog"
+)
+
+type CallParticipantInfo struct {
+	JID        string `json:"jid"`
+	Name       string `json:"name"`
+	State      string `json:"state"`
+	HandRaised bool   `json:"hand_raised"`
+}
+
+type CallSnapshot struct {
+	Active                 bool                  `json:"active"`
+	CallID                 string                `json:"call_id"`
+	PeerJID                string                `json:"peer_jid"`
+	PeerName               string                `json:"peer_name"`
+	PeerPhone              string                `json:"peer_phone"`
+	Direction              string                `json:"direction"` // incoming / outgoing
+	Phase                  string                `json:"phase"`     // idle, calling, ringing, connecting, active, ended, waiting_room
+	IsVideo                bool                  `json:"is_video"`
+	SendingVideo           bool                  `json:"sending_video"`
+	ReceivingVideo         bool                  `json:"receiving_video"`
+	VideoUpgradePending    bool                  `json:"video_upgrade_pending"`
+	RemoteVideoOrientation int                   `json:"remote_video_orientation"`
+	RemoteVideoSeq         uint64                `json:"remote_video_seq"`
+	Muted                  bool                  `json:"muted"`
+	AudioRoute             string                `json:"audio_route"` // earpiece, speaker, bluetooth
+	IsGroup                bool                  `json:"is_group"`
+	HandRaised             bool                  `json:"hand_raised"`
+	Participants           []CallParticipantInfo `json:"participants"`
+	LastReaction           string                `json:"last_reaction"`
+	StartedAt              int64                 `json:"started_at"`
+	AnsweredAt             int64                 `json:"answered_at"`
+	DurationSec            int                   `json:"duration_sec"`
+	Codec                  string                `json:"codec"`
+	EndReason              string                `json:"end_reason"`
+	HookError              string                `json:"hook_error"`
+}
+
+type VoIPManager struct {
+	waMgr    *WAManager
+	wa       *whatsmeow.Client
+	mc       *meowcaller.Client
+	store    *AppStore
+	hub      *EventHub
+	notifier *Notifier
+	dataDir  string
+
+	mu            sync.RWMutex
+	currentCall   *meowcaller.Call
+	snap          CallSnapshot
+	audioStarted  bool
+	videoStarted  bool
+	micCmd        *exec.Cmd
+	spkCmd        *exec.Cmd
+	spkStdin      io.WriteCloser
+	camCmd        *exec.Cmd
+	decCmd        *exec.Cmd
+	decStdin      io.WriteCloser
+	remoteJPGPath string
+	remoteJPGSeq  atomic.Uint64
+	mutedFlag     atomic.Bool
+	enabledFlag   atomic.Bool
+}
+
+func NewVoIPManager(waMgr *WAManager, store *AppStore, hub *EventHub, notifier *Notifier, dataDir string, logWriter io.Writer) *VoIPManager {
+	if logWriter == nil {
+		logWriter = os.Stderr
+	}
+	mcLogger := zerolog.New(zerolog.ConsoleWriter{
+		Out:        logWriter,
+		NoColor:    true,
+		TimeFormat: "15:04:05.000",
+	}).Level(zerolog.DebugLevel).With().Timestamp().Str("mod", "meowcaller").Logger()
+
+	mc := meowcaller.NewClient(waMgr.cli, meowcaller.WithLogger(mcLogger))
+	vm := &VoIPManager{
+		waMgr:         waMgr,
+		wa:            waMgr.cli,
+		mc:            mc,
+		store:         store,
+		hub:           hub,
+		notifier:      notifier,
+		dataDir:       dataDir,
+		remoteJPGPath: filepath.Join(dataDir, "tmp", "remote_video.jpg"),
+		snap: CallSnapshot{
+			Phase:        "idle",
+			AudioRoute:   "earpiece",
+			Codec:        "MLow 16kHz (Pure Go)",
+			Participants: []CallParticipantInfo{},
+		},
+	}
+	vm.enabledFlag.Store(store.GetSetting("voip_enabled", "1") != "0")
+	if err := mc.HookError(); err != nil {
+		log.Printf("[voip] meowcaller hook warning: %v", err)
+		vm.snap.HookError = err.Error()
+	} else {
+		log.Printf("[voip] meowcaller initialized (hook OK, enabled=%v)", vm.enabledFlag.Load())
+	}
+
+	mc.OnIncomingCall(vm.handleIncomingCall)
+	return vm
+}
+
+func normalizeCallTarget(target string) (string, error) {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return "", errors.New("nie podano numeru lub kontaktu")
+	}
+	if strings.ContainsRune(t, '@') {
+		j, err := types.ParseJID(t)
+		if err != nil {
+			return "", fmt.Errorf("nieprawidłowy identyfikator: %w", err)
+		}
+		if j.Server == types.LegacyUserServer {
+			j.Server = types.DefaultUserServer
+		}
+		return j.ToNonAD().String(), nil
+	}
+	digits := cleanPhoneDigits(t)
+	if strings.HasPrefix(digits, "00") && len(digits) > 9 {
+		digits = digits[2:]
+	}
+	if len(digits) < 7 {
+		return "", errors.New("podaj pełny numer telefonu z kierunkowym kraju (np. +48600123456)")
+	}
+	return digits, nil
+}
+
+func (v *VoIPManager) IsEnabled() bool {
+	return v.enabledFlag.Load()
+}
+
+func (v *VoIPManager) SetEnabled(enabled bool) {
+	v.enabledFlag.Store(enabled)
+	if enabled {
+		_ = v.store.SetSetting("voip_enabled", "1")
+	} else {
+		_ = v.store.SetSetting("voip_enabled", "0")
+	}
+}
+
+func (v *VoIPManager) Shutdown() {
+	v.mu.Lock()
+	c := v.currentCall
+	v.mu.Unlock()
+	if c != nil {
+		_ = c.Hangup()
+	}
+	v.stopMediaLocked()
+}
+
+func (v *VoIPManager) Snapshot() CallSnapshot {
+	v.mu.RLock()
+	s := v.snap
+	v.mu.RUnlock()
+	if s.Active && s.AnsweredAt > 0 && s.Phase == "active" {
+		s.DurationSec = int(time.Since(time.Unix(s.AnsweredAt, 0)).Seconds())
+	}
+	s.RemoteVideoSeq = v.remoteJPGSeq.Load()
+	return s
+}
+
+func (v *VoIPManager) emit() {
+	v.hub.Publish("call", v.Snapshot())
+}
+
+func phaseToString(p meowcaller.CallPhase) string {
+	switch p {
+	case meowcaller.CallPhaseIdle:
+		return "idle"
+	case meowcaller.CallPhaseCalling:
+		return "calling"
+	case meowcaller.CallPhaseRinging:
+		return "ringing"
+	case meowcaller.CallPhaseConnecting:
+		return "connecting"
+	case meowcaller.CallPhaseActive:
+		return "active"
+	case meowcaller.CallPhaseEnded:
+		return "ended"
+	case meowcaller.CallPhaseWaitingRoom:
+		return "waiting_room"
+	default:
+		return "idle"
+	}
+}
+
+func (v *VoIPManager) resolvePeerInfo(jid string) (string, string) {
+	if v.waMgr != nil {
+		name := v.waMgr.resolveNameWithLID(jid)
+		phone := v.waMgr.resolvePhoneForJID(jid)
+		return name, phone
+	}
+	return v.store.ResolveDisplayName(jid), ""
+}
+
+func (v *VoIPManager) handleIncomingCall(call *meowcaller.Call) {
+	peerJID := call.Peer().ToNonAD().String()
+	peerName, peerPhone := v.resolvePeerInfo(peerJID)
+	now := time.Now().Unix()
+
+	if !v.enabledFlag.Load() {
+		log.Printf("[voip] incoming call from %s (%s) ignored (VoIP disabled in settings)", peerName, peerJID)
+		_ = v.store.UpsertCallLog(CallLog{
+			ID:        call.ID(),
+			PeerJID:   peerJID,
+			PeerName:  peerName,
+			PeerPhone: peerPhone,
+			Direction: "incoming",
+			IsVideo:   call.IsVideo(),
+			Status:    "missed",
+			StartedAt: now,
+		})
+		v.notifier.NotifyMessage(peerJID, peerName, "📞 Przychodzące połączenie (VoIP wyłączone w Ustawieniach)")
+		v.hub.Publish("call_log_updated", map[string]any{"id": call.ID()})
+		return
+	}
+
+	log.Printf("[voip] incoming call %s from %s (%s / %s) video=%v", call.ID(), peerName, peerPhone, peerJID, call.IsVideo())
+
+	v.mu.Lock()
+	if v.currentCall != nil {
+		v.mu.Unlock()
+		log.Printf("[voip] rejecting incoming call %s: another call already active", call.ID())
+		_ = call.Reject()
+		return
+	}
+	v.currentCall = call
+	v.audioStarted = false
+	v.videoStarted = false
+	v.mutedFlag.Store(false)
+	route := "earpiece"
+	if call.IsVideo() {
+		route = "speaker"
+	}
+	_, isGroup := call.GroupState()
+	v.snap = CallSnapshot{
+		Active:       true,
+		CallID:       call.ID(),
+		PeerJID:      peerJID,
+		PeerName:     peerName,
+		PeerPhone:    peerPhone,
+		Direction:    "incoming",
+		Phase:        "ringing",
+		IsVideo:      call.IsVideo(),
+		AudioRoute:   route,
+		IsGroup:      isGroup,
+		StartedAt:    now,
+		Codec:        "MLow 16kHz (Pure Go)",
+		Participants: []CallParticipantInfo{},
+	}
+	v.mu.Unlock()
+
+	_ = v.store.UpsertCallLog(CallLog{
+		ID:        call.ID(),
+		PeerJID:   peerJID,
+		PeerName:  peerName,
+		PeerPhone: peerPhone,
+		Direction: "incoming",
+		IsVideo:   call.IsVideo(),
+		IsGroup:   isGroup,
+		Status:    "ringing",
+		StartedAt: now,
+	})
+
+	v.attachCallCallbacks(call)
+	v.notifier.NotifyIncomingCall(peerName, call.IsVideo())
+	v.emit()
+}
+
+func (v *VoIPManager) StartCall(ctx context.Context, target string, video bool) (CallSnapshot, error) {
+	if !v.enabledFlag.Load() {
+		return v.Snapshot(), errors.New("połączenia VoIP są wyłączone w Ustawieniach")
+	}
+	if v.wa == nil || !v.wa.IsConnected() {
+		return v.Snapshot(), errors.New("brak połączenia z WhatsApp")
+	}
+	if err := v.mc.HookError(); err != nil {
+		return v.Snapshot(), fmt.Errorf("silnik VoIP niedostępny: %w", err)
+	}
+	normTarget, err := normalizeCallTarget(target)
+	if err != nil {
+		return v.Snapshot(), err
+	}
+
+	v.mu.Lock()
+	if v.currentCall != nil {
+		v.mu.Unlock()
+		return v.Snapshot(), errors.New("trwa już aktywne połączenie")
+	}
+	v.mu.Unlock()
+
+	log.Printf("[voip] StartCall target=%q normalized=%q video=%v", target, normTarget, video)
+	callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	call, err := v.mc.CallWithOptions(callCtx, normTarget, meowcaller.CallOptions{Video: video})
+	if err != nil {
+		log.Printf("[voip] StartCall(%q) failed: %v", normTarget, err)
+		return v.Snapshot(), err
+	}
+
+	peerJID := call.Peer().ToNonAD().String()
+	if peerJID == "" {
+		if j, err := parseTargetJID(normTarget); err == nil {
+			peerJID = j.ToNonAD().String()
+		}
+	}
+	peerName, peerPhone := v.resolvePeerInfo(peerJID)
+	now := time.Now().Unix()
+	route := "earpiece"
+	if video {
+		route = "speaker"
+	}
+
+	v.mu.Lock()
+	v.currentCall = call
+	v.audioStarted = false
+	v.videoStarted = false
+	v.mutedFlag.Store(false)
+	v.snap = CallSnapshot{
+		Active:       true,
+		CallID:       call.ID(),
+		PeerJID:      peerJID,
+		PeerName:     peerName,
+		PeerPhone:    peerPhone,
+		Direction:    "outgoing",
+		Phase:        phaseToString(call.State()),
+		IsVideo:      video,
+		AudioRoute:   route,
+		IsGroup:      false,
+		StartedAt:    now,
+		Codec:        "MLow 16kHz (Pure Go)",
+		Participants: []CallParticipantInfo{},
+	}
+	v.mu.Unlock()
+
+	_ = v.store.UpsertCallLog(CallLog{
+		ID:        call.ID(),
+		PeerJID:   peerJID,
+		PeerName:  peerName,
+		PeerPhone: peerPhone,
+		Direction: "outgoing",
+		IsVideo:   video,
+		IsGroup:   false,
+		Status:    "calling",
+		StartedAt: now,
+	})
+
+	log.Printf("[voip] outgoing call %s created for %s (%s / %s), phase=%s", call.ID(), peerName, peerPhone, peerJID, phaseToString(call.State()))
+	v.attachCallCallbacks(call)
+	v.reconcilePostAttach(call)
+	v.emit()
+	return v.Snapshot(), nil
+}
+
+func (v *VoIPManager) StartGroupCall(ctx context.Context, groupJID string, targets []string, video bool) (CallSnapshot, error) {
+	if !v.enabledFlag.Load() {
+		return v.Snapshot(), errors.New("połączenia VoIP są wyłączone w Ustawieniach")
+	}
+	if v.wa == nil || !v.wa.IsConnected() {
+		return v.Snapshot(), errors.New("brak połączenia z WhatsApp")
+	}
+	if err := v.mc.HookError(); err != nil {
+		return v.Snapshot(), fmt.Errorf("silnik VoIP niedostępny: %w", err)
+	}
+	v.mu.Lock()
+	if v.currentCall != nil {
+		v.mu.Unlock()
+		return v.Snapshot(), errors.New("trwa już aktywne połączenie")
+	}
+	v.mu.Unlock()
+
+	log.Printf("[voip] StartGroupCall group=%q targets=%d video=%v", groupJID, len(targets), video)
+	callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	var call *meowcaller.Call
+	var err error
+	if groupJID != "" {
+		call, err = v.mc.GroupCallByIDWithOptions(callCtx, groupJID, meowcaller.GroupCallOptions{
+			GroupJID: groupJID,
+			Video:    video,
+		})
+	} else {
+		normTargets := make([]string, 0, len(targets))
+		for _, t := range targets {
+			if nt, nerr := normalizeCallTarget(t); nerr == nil {
+				normTargets = append(normTargets, nt)
+			}
+		}
+		call, err = v.mc.GroupCallWithOptions(callCtx, normTargets, meowcaller.GroupCallOptions{Video: video})
+	}
+	if err != nil {
+		log.Printf("[voip] StartGroupCall failed: %v", err)
+		return v.Snapshot(), err
+	}
+
+	peerJID := groupJID
+	if peerJID == "" && len(targets) > 0 {
+		peerJID = targets[0]
+	}
+	peerName, peerPhone := v.resolvePeerInfo(peerJID)
+	now := time.Now().Unix()
+
+	v.mu.Lock()
+	v.currentCall = call
+	v.audioStarted = false
+	v.videoStarted = false
+	v.mutedFlag.Store(false)
+	v.snap = CallSnapshot{
+		Active:       true,
+		CallID:       call.ID(),
+		PeerJID:      peerJID,
+		PeerName:     peerName,
+		PeerPhone:    peerPhone,
+		Direction:    "outgoing",
+		Phase:        phaseToString(call.State()),
+		IsVideo:      video,
+		AudioRoute:   "speaker",
+		IsGroup:      true,
+		StartedAt:    now,
+		Codec:        "MLow 16kHz (Pure Go)",
+		Participants: []CallParticipantInfo{},
+	}
+	v.mu.Unlock()
+
+	_ = v.store.UpsertCallLog(CallLog{
+		ID:        call.ID(),
+		PeerJID:   peerJID,
+		PeerName:  peerName,
+		PeerPhone: peerPhone,
+		Direction: "outgoing",
+		IsVideo:   video,
+		IsGroup:   true,
+		Status:    "calling",
+		StartedAt: now,
+	})
+
+	v.attachCallCallbacks(call)
+	v.reconcilePostAttach(call)
+	v.emit()
+	return v.Snapshot(), nil
+}
+
+func (v *VoIPManager) reconcilePostAttach(call *meowcaller.Call) {
+	st := call.State()
+	if st == meowcaller.CallPhaseEnded {
+		v.finalizeCall(call, "ended_early")
+		return
+	}
+	v.mu.Lock()
+	if v.currentCall == call {
+		v.snap.Phase = phaseToString(st)
+	}
+	v.mu.Unlock()
+}
+
+func (v *VoIPManager) attachCallCallbacks(call *meowcaller.Call) {
+	call.OnStateChange(func(phase meowcaller.CallPhase) {
+		pStr := phaseToString(phase)
+		log.Printf("[voip] call %s phase -> %s", call.ID(), pStr)
+		v.mu.Lock()
+		if v.currentCall != call {
+			v.mu.Unlock()
+			return
+		}
+		v.snap.Phase = pStr
+		if phase == meowcaller.CallPhaseActive && v.snap.AnsweredAt == 0 {
+			v.snap.AnsweredAt = time.Now().Unix()
+		}
+		v.mu.Unlock()
+		v.emit()
+	})
+
+	call.OnPeerAccept(func() {
+		log.Printf("[voip] call %s peer accepted", call.ID())
+		v.notifier.ClearIncomingCall()
+		v.mu.Lock()
+		if v.currentCall != call {
+			v.mu.Unlock()
+			return
+		}
+		if v.snap.AnsweredAt == 0 {
+			v.snap.AnsweredAt = time.Now().Unix()
+		}
+		route := v.snap.AudioRoute
+		v.mu.Unlock()
+		// Start audio bridge early so the very first inbound RTP frames are never lost
+		v.startAudioBridge(call, route)
+		v.emit()
+	})
+
+	call.OnReady(func() {
+		log.Printf("[voip] call %s media ready!", call.ID())
+		v.notifier.ClearIncomingCall()
+		v.mu.Lock()
+		if v.currentCall != call {
+			v.mu.Unlock()
+			return
+		}
+		if v.snap.AnsweredAt == 0 {
+			v.snap.AnsweredAt = time.Now().Unix()
+		}
+		v.snap.Phase = "active"
+		isVideo := v.snap.IsVideo
+		route := v.snap.AudioRoute
+		v.mu.Unlock()
+
+		v.startAudioBridge(call, route)
+		if isVideo {
+			v.startVideoBridge(call, true)
+		} else {
+			v.startVideoReceiverOnly(call)
+		}
+		v.emit()
+	})
+
+	call.OnVideoState(func(vs meowcaller.VideoState) {
+		log.Printf("[voip] video state: active=%v upgrade=%v orient=%d", vs.Active, vs.Upgrade, vs.Orientation)
+		v.mu.Lock()
+		if v.currentCall != call {
+			v.mu.Unlock()
+			return
+		}
+		v.snap.ReceivingVideo = vs.Active
+		v.snap.VideoUpgradePending = vs.Upgrade
+		v.snap.RemoteVideoOrientation = vs.Orientation
+		if vs.Active {
+			v.snap.IsVideo = true
+		}
+		v.mu.Unlock()
+		if vs.Active {
+			v.startVideoReceiverOnly(call)
+		}
+		v.emit()
+	})
+
+	call.OnGroupState(func(gs meowcaller.GroupCallState) {
+		parts := make([]CallParticipantInfo, 0, len(gs.Participants))
+		for _, p := range gs.Participants {
+			pj := p.JID.ToNonAD().String()
+			pName, _ := v.resolvePeerInfo(pj)
+			parts = append(parts, CallParticipantInfo{
+				JID:        pj,
+				Name:       pName,
+				State:      p.State,
+				HandRaised: p.HandRaised,
+			})
+		}
+		v.mu.Lock()
+		if v.currentCall == call {
+			v.snap.IsGroup = true
+			v.snap.Participants = parts
+		}
+		v.mu.Unlock()
+		v.emit()
+	})
+
+	call.OnReaction(func(rx meowcaller.CallReaction) {
+		v.mu.Lock()
+		if v.currentCall == call {
+			if rx.Removed {
+				v.snap.LastReaction = ""
+			} else {
+				v.snap.LastReaction = rx.Emoji
+			}
+		}
+		v.mu.Unlock()
+		v.emit()
+	})
+
+	call.OnEnd(func(reason string) {
+		v.finalizeCall(call, reason)
+	})
+}
+
+func (v *VoIPManager) finalizeCall(call *meowcaller.Call, reason string) {
+	log.Printf("[voip] call %s ended: %s", call.ID(), reason)
+	v.notifier.ClearIncomingCall()
+
+	v.mu.Lock()
+	if v.currentCall != call {
+		v.mu.Unlock()
+		return
+	}
+	now := time.Now().Unix()
+	dur := 0
+	status := "missed"
+	if v.snap.AnsweredAt > 0 {
+		dur = int(now - v.snap.AnsweredAt)
+		if dur < 0 {
+			dur = 0
+		}
+		status = "answered"
+	} else if v.snap.Direction == "outgoing" {
+		status = "unanswered"
+	} else if strings.Contains(strings.ToLower(reason), "reject") {
+		status = "rejected"
+	}
+
+	cl := CallLog{
+		ID:          v.snap.CallID,
+		PeerJID:     v.snap.PeerJID,
+		PeerName:    v.snap.PeerName,
+		PeerPhone:   v.snap.PeerPhone,
+		Direction:   v.snap.Direction,
+		IsVideo:     v.snap.IsVideo,
+		IsGroup:     v.snap.IsGroup,
+		Status:      status,
+		StartedAt:   v.snap.StartedAt,
+		AnsweredAt:  v.snap.AnsweredAt,
+		EndedAt:     now,
+		DurationSec: dur,
+	}
+	v.snap.Active = false
+	v.snap.Phase = "ended"
+	v.snap.EndReason = reason
+	v.snap.DurationSec = dur
+	v.currentCall = nil
+	v.stopMediaLocked()
+	v.mu.Unlock()
+
+	_ = v.store.UpsertCallLog(cl)
+	v.setPulsePort("output-speaker")
+	v.emit()
+	v.hub.Publish("call_log_updated", cl)
+}
+
+func (v *VoIPManager) Answer() error {
+	v.mu.RLock()
+	call := v.currentCall
+	route := v.snap.AudioRoute
+	v.mu.RUnlock()
+	if call == nil {
+		return errors.New("brak połączenia do odebrania")
+	}
+	log.Printf("[voip] answering call %s", call.ID())
+	v.notifier.ClearIncomingCall()
+	// Pre-attach audio bridge before answering so inbound RTP has a live sink immediately
+	v.startAudioBridge(call, route)
+	if err := call.Answer(); err != nil {
+		log.Printf("[voip] answer call %s failed: %v", call.ID(), err)
+		return err
+	}
+	return nil
+}
+
+func (v *VoIPManager) Reject() error {
+	v.mu.RLock()
+	call := v.currentCall
+	v.mu.RUnlock()
+	if call == nil {
+		return nil
+	}
+	log.Printf("[voip] rejecting call %s", call.ID())
+	v.notifier.ClearIncomingCall()
+	err := call.Reject()
+	if err != nil {
+		log.Printf("[voip] reject call %s error: %v (cleaning up locally)", call.ID(), err)
+		v.finalizeCall(call, "rejected")
+	}
+	return err
+}
+
+func (v *VoIPManager) Hangup() error {
+	v.mu.RLock()
+	call := v.currentCall
+	v.mu.RUnlock()
+	if call == nil {
+		return nil
+	}
+	log.Printf("[voip] hanging up call %s", call.ID())
+	v.notifier.ClearIncomingCall()
+	err := call.Hangup()
+	if err != nil {
+		log.Printf("[voip] hangup call %s error: %v (cleaning up locally)", call.ID(), err)
+		v.finalizeCall(call, "hangup")
+	}
+	return err
+}
+
+func (v *VoIPManager) SetMuted(muted bool) error {
+	v.mutedFlag.Store(muted)
+	v.mu.Lock()
+	call := v.currentCall
+	v.snap.Muted = muted
+	v.mu.Unlock()
+	if call != nil {
+		_ = call.SetMuted(muted)
+	}
+	v.emit()
+	return nil
+}
+
+func (v *VoIPManager) SetAudioRoute(route string) error {
+	port := "output-earpiece"
+	switch route {
+	case "speaker":
+		port = "output-speaker"
+	case "bluetooth":
+		port = "output-bluetooth_sco"
+	default:
+		route = "earpiece"
+		port = "output-earpiece"
+	}
+	v.setPulsePort(port)
+	v.mu.Lock()
+	v.snap.AudioRoute = route
+	v.mu.Unlock()
+	v.emit()
+	return nil
+}
+
+func (v *VoIPManager) SetVideoEnabled(enabled bool) error {
+	v.mu.Lock()
+	call := v.currentCall
+	v.mu.Unlock()
+	if call == nil {
+		return errors.New("brak aktywnego połączenia")
+	}
+	if enabled {
+		if err := call.StartVideo(); err != nil {
+			_ = call.SetVideoEnabled(true)
+		}
+		v.startVideoBridge(call, true)
+		_ = v.SetAudioRoute("speaker")
+	} else {
+		_ = call.StopVideo()
+		v.mu.Lock()
+		v.stopCameraLocked()
+		v.snap.SendingVideo = false
+		v.mu.Unlock()
+	}
+	v.emit()
+	return nil
+}
+
+func (v *VoIPManager) AcceptVideoUpgrade() error {
+	v.mu.Lock()
+	call := v.currentCall
+	v.snap.VideoUpgradePending = false
+	v.snap.IsVideo = true
+	v.mu.Unlock()
+	if call == nil {
+		return errors.New("brak aktywnego połączenia")
+	}
+	if err := call.AcceptVideo(); err != nil {
+		return err
+	}
+	v.startVideoBridge(call, true)
+	_ = v.SetAudioRoute("speaker")
+	v.emit()
+	return nil
+}
+
+func (v *VoIPManager) SendReaction(emoji string) error {
+	v.mu.RLock()
+	call := v.currentCall
+	v.mu.RUnlock()
+	if call == nil {
+		return errors.New("brak aktywnego połączenia")
+	}
+	return call.SendReaction(emoji)
+}
+
+func (v *VoIPManager) SetHandRaised(raised bool) error {
+	v.mu.Lock()
+	call := v.currentCall
+	v.snap.HandRaised = raised
+	v.mu.Unlock()
+	if call == nil {
+		return errors.New("brak aktywnego połączenia")
+	}
+	err := call.SetHandRaised(raised)
+	v.emit()
+	return err
+}
+
+func (v *VoIPManager) AddParticipant(ctx context.Context, target string) error {
+	v.mu.RLock()
+	call := v.currentCall
+	v.mu.RUnlock()
+	if call == nil {
+		return errors.New("brak aktywnego połączenia")
+	}
+	norm, err := normalizeCallTarget(target)
+	if err != nil {
+		return err
+	}
+	return call.AddParticipant(ctx, norm)
+}
+
+func (v *VoIPManager) setPulsePort(port string) {
+	if _, err := exec.LookPath("pactl"); err != nil {
+		return
+	}
+	cmd := exec.Command("pactl", "set-sink-port", "sink.primary_output", port)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		log.Printf("[voip] pactl set-sink-port %s failed: %v (%s)", port, err, strings.TrimSpace(string(out)))
+	}
+}
+
+// bufferedMicSource continuously drains parec in a background goroutine into a tiny
+// ring channel so meowcaller's 60ms RTP send loop never blocks or accumulates pipe lag.
+type bufferedMicSource struct {
+	rc     io.ReadCloser
+	muted  *atomic.Bool
+	frames chan []float32
+	done   chan struct{}
+	once   sync.Once
+}
+
+func newBufferedMicSource(rc io.ReadCloser, muted *atomic.Bool) *bufferedMicSource {
+	b := &bufferedMicSource{
+		rc:     rc,
+		muted:  muted,
+		frames: make(chan []float32, 3),
+		done:   make(chan struct{}),
+	}
+	go b.pump()
+	return b
+}
+
+func (b *bufferedMicSource) pump() {
+	defer close(b.done)
+	raw := make([]byte, meowcaller.FrameSamples*2)
+	for {
+		n, err := io.ReadFull(b.rc, raw)
+		if n > 0 {
+			if n < len(raw) {
+				clear(raw[n:])
+			}
+			frame := make([]float32, meowcaller.FrameSamples)
+			if !b.muted.Load() {
+				for i := range frame {
+					frame[i] = float32(int16(binary.LittleEndian.Uint16(raw[2*i:]))) / 32768.0
+				}
+			}
+			select {
+			case b.frames <- frame:
+			default:
+				select {
+				case <-b.frames:
+				default:
+				}
+				select {
+				case b.frames <- frame:
+				default:
+				}
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (b *bufferedMicSource) ReadFrame() ([]float32, error) {
+	select {
+	case f := <-b.frames:
+		return f, nil
+	default:
+		select {
+		case <-b.done:
+			return nil, io.EOF
+		default:
+			return nil, nil
+		}
+	}
+}
+
+func (b *bufferedMicSource) Close() error {
+	var err error
+	b.once.Do(func() {
+		err = b.rc.Close()
+	})
+	return err
+}
+
+func logCmdStderr(tag string, rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	data, _ := io.ReadAll(io.LimitReader(rc, 8192))
+	_ = rc.Close()
+	if s := strings.TrimSpace(string(data)); s != "" {
+		log.Printf("[voip] %s stderr: %s", tag, s)
+	}
+}
+
+func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
+	v.mu.Lock()
+	if v.audioStarted || v.currentCall != call {
+		v.mu.Unlock()
+		return
+	}
+	v.audioStarted = true
+	v.mu.Unlock()
+
+	if route == "speaker" {
+		v.setPulsePort("output-speaker")
+	} else if route == "bluetooth" {
+		v.setPulsePort("output-bluetooth_sco")
+	} else {
+		v.setPulsePort("output-earpiece")
+	}
+
+	// 1) Speaker output via pacat (float32le, 16000 Hz, mono, low latency)
+	if pacatPath, err := exec.LookPath("pacat"); err == nil {
+		spkCmd := exec.Command(pacatPath,
+			"--playback",
+			"--format=float32le",
+			"--rate=16000",
+			"--channels=1",
+			"--latency-msec=20",
+			"--stream-name=FishWhatsApp Call",
+			"--property=media.role=phone",
+			"-d", "sink.primary_output",
+		)
+		spkStderr, _ := spkCmd.StderrPipe()
+		if stdin, err := spkCmd.StdinPipe(); err == nil {
+			if err := spkCmd.Start(); err == nil {
+				go logCmdStderr("pacat", spkStderr)
+				v.mu.Lock()
+				v.spkCmd = spkCmd
+				v.spkStdin = stdin
+				v.mu.Unlock()
+
+				call.Receive(meowcaller.SinkFunc(func(pcm []float32) {
+					if len(pcm) == 0 {
+						return
+					}
+					buf := make([]byte, len(pcm)*4)
+					for i, sample := range pcm {
+						if sample > 1.0 {
+							sample = 1.0
+						} else if sample < -1.0 {
+							sample = -1.0
+						}
+						binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(sample))
+					}
+					v.mu.RLock()
+					w := v.spkStdin
+					v.mu.RUnlock()
+					if w != nil {
+						_, _ = w.Write(buf)
+					}
+				}))
+				log.Printf("[voip] PulseAudio speaker bridge started (16kHz float32le)")
+			} else {
+				log.Printf("[voip] start pacat failed: %v", err)
+			}
+		}
+	} else {
+		log.Printf("[voip] pacat not found in PATH: %v", err)
+	}
+
+	// 2) Microphone input via parec (s16le, 16000 Hz, mono, low latency -> non-blocking bufferedMicSource)
+	if parecPath, err := exec.LookPath("parec"); err == nil {
+		micCmd := exec.Command(parecPath,
+			"--format=s16le",
+			"--rate=16000",
+			"--channels=1",
+			"--latency-msec=20",
+			"--stream-name=FishWhatsApp Mic",
+			"--property=media.role=phone",
+			"-d", "source.primary_input",
+		)
+		micStderr, _ := micCmd.StderrPipe()
+		if stdout, err := micCmd.StdoutPipe(); err == nil {
+			if err := micCmd.Start(); err == nil {
+				go logCmdStderr("parec", micStderr)
+				v.mu.Lock()
+				v.micCmd = micCmd
+				v.mu.Unlock()
+				src := newBufferedMicSource(stdout, &v.mutedFlag)
+				call.Play(src)
+				log.Printf("[voip] PulseAudio mic bridge started (16kHz s16le non-blocking)")
+			} else {
+				log.Printf("[voip] start parec failed: %v", err)
+			}
+		}
+	} else {
+		log.Printf("[voip] parec not found in PATH: %v", err)
+	}
+}
+
+func (v *VoIPManager) startVideoReceiverOnly(call *meowcaller.Call) {
+	v.mu.Lock()
+	if v.decCmd != nil || v.currentCall != call {
+		v.mu.Unlock()
+		return
+	}
+	v.mu.Unlock()
+
+	gstPath, err := exec.LookPath("gst-launch-1.0")
+	if err != nil {
+		log.Printf("[voip] gst-launch-1.0 unavailable on device; video decode disabled")
+		return
+	}
+	// Decode incoming Annex-B H.264 access units to JPEG frames written atomically to remote_video.jpg
+	decCmd := exec.Command(gstPath, "-q",
+		"fdsrc", "!", "video/x-h264,stream-format=byte-stream", "!",
+		"h264parse", "!", "avdec_h264", "!",
+		"videoconvert", "!", "jpegenc", "quality=75", "!",
+		"multifilesink", "location="+v.remoteJPGPath, "max-files=1",
+	)
+	stdin, err := decCmd.StdinPipe()
+	if err != nil {
+		return
+	}
+	if err := decCmd.Start(); err != nil {
+		log.Printf("[voip] gstreamer h264 decoder failed: %v", err)
+		return
+	}
+	v.mu.Lock()
+	v.decCmd = decCmd
+	v.decStdin = stdin
+	v.mu.Unlock()
+
+	call.ReceiveVideo(meowcaller.VideoSinkFunc(func(au []byte) {
+		if len(au) == 0 {
+			return
+		}
+		v.mu.RLock()
+		w := v.decStdin
+		v.mu.RUnlock()
+		if w != nil {
+			_, _ = w.Write(au)
+			v.remoteJPGSeq.Add(1)
+		}
+	}))
+	log.Printf("[voip] GStreamer remote H.264 video decoder started")
+}
+
+func (v *VoIPManager) startVideoBridge(call *meowcaller.Call, sendCamera bool) {
+	v.startVideoReceiverOnly(call)
+	if !sendCamera {
+		return
+	}
+	v.mu.Lock()
+	if v.videoStarted || v.currentCall != call {
+		v.mu.Unlock()
+		return
+	}
+	v.videoStarted = true
+	v.snap.SendingVideo = true
+	v.mu.Unlock()
+
+	gstPath, err := exec.LookPath("gst-launch-1.0")
+	if err != nil {
+		log.Printf("[voip] gst-launch-1.0 unavailable on device; camera capture disabled")
+		v.mu.Lock()
+		v.videoStarted = false
+		v.snap.SendingVideo = false
+		v.mu.Unlock()
+		return
+	}
+	// Front camera via Sailfish droidcamsrc -> H.264 byte-stream Annex B -> stdout
+	camCmd := exec.Command(gstPath, "-q",
+		"droidcamsrc", "camera-device=1", "mode=2", "!",
+		"video/x-raw,width=480,height=640,framerate=15/1", "!",
+		"droidvenc", "bitrate=600000", "!",
+		"h264parse", "config-interval=1", "!",
+		"video/x-h264,stream-format=byte-stream,alignment=au", "!",
+		"fdsink", "fd=1",
+	)
+	stdout, err := camCmd.StdoutPipe()
+	if err != nil {
+		return
+	}
+	if err := camCmd.Start(); err != nil {
+		log.Printf("[voip] camera capture failed to start: %v", err)
+		return
+	}
+	v.mu.Lock()
+	v.camCmd = camCmd
+	v.mu.Unlock()
+
+	go v.pumpAnnexBToCall(call, stdout)
+	log.Printf("[voip] Sailfish front camera H.264 capture started")
+}
+
+// pumpAnnexBToCall splits an Annex-B byte-stream on 00 00 00 01 boundaries into access units for meowcaller.SendVideo
+func (v *VoIPManager) pumpAnnexBToCall(call *meowcaller.Call, r io.Reader) {
+	startCode := []byte{0x00, 0x00, 0x00, 0x01}
+	buf := make([]byte, 64*1024)
+	var acc []byte
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			acc = append(acc, buf[:n]...)
+			for {
+				idx := bytes.Index(acc, startCode)
+				if idx < 0 {
+					break
+				}
+				next := bytes.Index(acc[idx+4:], startCode)
+				if next < 0 {
+					break
+				}
+				end := idx + 4 + next
+				nal := make([]byte, end-idx)
+				copy(nal, acc[idx:end])
+				acc = acc[end:]
+				_ = call.SendVideo(nal)
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (v *VoIPManager) stopCameraLocked() {
+	if v.camCmd != nil && v.camCmd.Process != nil {
+		_ = v.camCmd.Process.Kill()
+		_ = v.camCmd.Wait()
+	}
+	v.camCmd = nil
+	v.videoStarted = false
+}
+
+func (v *VoIPManager) stopMediaLocked() {
+	if v.micCmd != nil && v.micCmd.Process != nil {
+		_ = v.micCmd.Process.Kill()
+		_ = v.micCmd.Wait()
+	}
+	v.micCmd = nil
+
+	if v.spkStdin != nil {
+		_ = v.spkStdin.Close()
+		v.spkStdin = nil
+	}
+	if v.spkCmd != nil && v.spkCmd.Process != nil {
+		_ = v.spkCmd.Process.Kill()
+		_ = v.spkCmd.Wait()
+	}
+	v.spkCmd = nil
+
+	v.stopCameraLocked()
+
+	if v.decStdin != nil {
+		_ = v.decStdin.Close()
+		v.decStdin = nil
+	}
+	if v.decCmd != nil && v.decCmd.Process != nil {
+		_ = v.decCmd.Process.Kill()
+		_ = v.decCmd.Wait()
+	}
+	v.decCmd = nil
+
+	v.audioStarted = false
+	_ = os.Remove(v.remoteJPGPath)
+}
+
+func (v *VoIPManager) RemoteVideoPath() string {
+	return v.remoteJPGPath
+}
+
+var _ = fmt.Sprintf

@@ -1,0 +1,151 @@
+import QtQuick 2.0
+import Sailfish.Silica 1.0
+import "../i18n.js" as Helpers
+
+Page {
+    id: statusPage
+
+    property bool composeMode: false
+    property var statusObj: ({})
+    property string selectedImagePath: ""
+    property string selectedBgColor: "#128C7E"
+    property bool posting: false
+
+    // Viewer mode
+    Rectangle {
+        visible: !composeMode
+        anchors.fill: parent
+        color: statusObj.bg_color || "#0B141A"
+
+        Image {
+            visible: statusObj.msg_type === "image" && statusObj.media_path
+            anchors.fill: parent
+            fillMode: Image.PreserveAspectFit
+            source: statusObj.media_path ? appWindow.mediaUrl(statusObj.media_path) : ""
+        }
+
+        Column {
+            anchors {
+                top: parent.top
+                left: parent.left
+                right: parent.right
+                margins: Theme.horizontalPageMargin
+                topMargin: Theme.paddingLarge * 2
+            }
+            Label {
+                text: statusObj.sender_name || "Status"
+                font.pixelSize: Theme.fontSizeLarge
+                font.bold: true
+                color: "#FFFFFF"
+            }
+            Label {
+                text: Helpers.formatTime(statusObj.timestamp)
+                font.pixelSize: Theme.fontSizeExtraSmall
+                color: Theme.rgba("#FFFFFF", 0.75)
+            }
+        }
+
+        Label {
+            visible: statusObj.msg_type === "text"
+            anchors.centerIn: parent
+            width: parent.width - Theme.horizontalPageMargin * 2
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            font.pixelSize: Theme.fontSizeExtraLarge
+            color: "#FFFFFF"
+            text: statusObj.body || ""
+        }
+
+        Label {
+            visible: statusObj.caption && statusObj.caption !== ""
+            anchors {
+                bottom: parent.bottom
+                left: parent.left
+                right: parent.right
+                margins: Theme.horizontalPageMargin
+                bottomMargin: Theme.paddingLarge * 2
+            }
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            font.pixelSize: Theme.fontSizeMedium
+            color: "#FFFFFF"
+            text: statusObj.caption || ""
+        }
+    }
+
+    // Compose mode
+    SilicaFlickable {
+        visible: composeMode
+        anchors.fill: parent
+        contentHeight: compCol.height + Theme.paddingLarge * 2
+
+        Column {
+            id: compCol
+            width: parent.width
+            spacing: Theme.paddingMedium
+
+            PageHeader { title: "Nowy status WhatsApp" }
+
+            TextArea {
+                id: statusInput
+                width: parent.width
+                label: "Treść statusu lub podpis do zdjęcia"
+                placeholderText: "Co u Ciebie słychać?"
+            }
+
+            Row {
+                anchors.horizontalCenter: parent.horizontalCenter
+                spacing: Theme.paddingSmall
+                Repeater {
+                    model: ["#128C7E", "#075E54", "#1E88E5", "#8E24AA", "#D81B60", "#263238"]
+                    Rectangle {
+                        width: Theme.dp(56)
+                        height: width
+                        radius: width / 2
+                        color: modelData
+                        border.width: statusPage.selectedBgColor === modelData ? 4 : 0
+                        border.color: "#FFFFFF"
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: statusPage.selectedBgColor = modelData
+                        }
+                    }
+                }
+            }
+
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: selectedImagePath ? "Zmień zdjęcie" : "Dodaj zdjęcie (opcjonalnie)"
+                onClicked: {
+                    var p = pageStack.push(Qt.resolvedUrl("SafeFilePickerPage.qml"), { mode: "image" })
+                    p.fileSelected.connect(function(fp) { statusPage.selectedImagePath = fp })
+                }
+            }
+
+            Label {
+                visible: selectedImagePath !== ""
+                x: Theme.horizontalPageMargin
+                width: parent.width - Theme.horizontalPageMargin * 2
+                wrapMode: Text.Wrap
+                font.pixelSize: Theme.fontSizeExtraSmall
+                color: "#25D366"
+                text: "Wybrane zdjęcie: " + selectedImagePath
+            }
+
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: posting ? "Publikowanie…" : "Opublikuj status"
+                enabled: !posting && (statusInput.text.trim() !== "" || selectedImagePath !== "")
+                onClicked: {
+                    posting = true
+                    appWindow.apiCall("post_status", [statusInput.text.trim(), selectedImagePath, selectedBgColor], function(res) {
+                        posting = false
+                        if (res && res.ok) {
+                            pageStack.pop()
+                        }
+                    })
+                }
+            }
+        }
+    }
+}

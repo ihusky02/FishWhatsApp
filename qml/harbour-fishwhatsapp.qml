@@ -1,0 +1,318 @@
+import QtQuick 2.0
+import Sailfish.Silica 1.0
+import io.thp.pyotherside 1.5
+import "i18n.js" as Helpers
+import "pages"
+import "cover"
+
+ApplicationWindow {
+    id: appWindow
+
+    property string appVersion: "0.1.0"
+    property string daemonUrl: "http://127.0.0.1:18745"
+    property string dataDir: "/home/defaultuser/.local/share/harbour-fishwhatsapp"
+
+    property bool bridgeReady: false
+    property bool paired: false
+    property bool connected: false
+    property string selfJID: ""
+    property string selfName: ""
+    property string qrCode: ""
+    property int qrSeq: 0
+    property string pairingCode: ""
+    property string statusText: "Uruchamianie demona…"
+    property string lastError: ""
+    property int totalUnread: 0
+    property bool voipEnabled: true
+
+    property var activeCall: ({
+        active: false,
+        call_id: "",
+        peer_jid: "",
+        peer_name: "",
+        peer_phone: "",
+        direction: "",
+        phase: "idle",
+        is_video: false,
+        sending_video: false,
+        receiving_video: false,
+        video_upgrade_pending: false,
+        remote_video_orientation: 0,
+        remote_video_seq: 0,
+        muted: false,
+        audio_route: "earpiece",
+        is_group: false,
+        hand_raised: false,
+        participants: [],
+        last_reaction: "",
+        started_at: 0,
+        answered_at: 0,
+        duration_sec: 0,
+        codec: "MLow 16kHz",
+        end_reason: "",
+        hook_error: ""
+    })
+
+    property var typingMap: ({})
+    property var presenceMap: ({})
+    property bool callPageOpen: false
+    property bool _switchedToMain: false
+    property string errorToast: ""
+
+    Timer {
+        id: errorToastTimer
+        interval: 6000
+        repeat: false
+        onTriggered: appWindow.errorToast = ""
+    }
+
+    function showError(msg) {
+        if (!msg) return
+        lastError = String(msg)
+        errorToast = String(msg)
+        errorToastTimer.restart()
+    }
+
+    // Signals for pages to react immediately
+    signal chatsChanged()
+    signal messageReceived(var msg)
+    signal messageUpdated(var patch)
+    signal statusesChanged()
+    signal callLogsChanged()
+    signal callStateChanged(var callSnap)
+    signal typingChanged(string chatJid)
+    signal presenceChanged(string jid)
+
+    initialPage: Component { MainPage {} }
+    cover: Component { CoverPage {} }
+    allowedOrientations: defaultAllowedOrientations
+
+    Python {
+        id: py
+
+        Component.onCompleted: {
+            addImportPath(Qt.resolvedUrl("../python"))
+            importModule("fishwhatsapp_bridge", function() {
+                setHandler("wa_event", function(evt) {
+                    appWindow.handleEvent(evt)
+                })
+                call("fishwhatsapp_bridge.init_bridge", [], function(res) {
+                    appWindow.bridgeReady = true
+                    if (res && res.state) {
+                        appWindow.applyState(res.state)
+                    } else if (res && res.error) {
+                        appWindow.lastError = res.error
+                        appWindow.statusText = "Błąd demona"
+                    }
+                    if (res && res.call) {
+                        appWindow.applyCall(res.call)
+                    }
+                    appWindow.apiCall("set_app_active", [Qt.application.state === Qt.ApplicationActive])
+                    appWindow.chatsChanged()
+                })
+            })
+        }
+
+        onError: {
+            console.log("FishWhatsApp Python error:", traceback)
+            appWindow.lastError = traceback
+        }
+    }
+
+    Connections {
+        target: Qt.application
+        onStateChanged: {
+            if (appWindow.bridgeReady) {
+                appWindow.apiCall("set_app_active", [Qt.application.state === Qt.ApplicationActive])
+            }
+        }
+    }
+
+    function apiCall(funcName, args, cb) {
+        py.call("fishwhatsapp_bridge." + funcName, args || [], function(res) {
+            if (cb) cb(res)
+        })
+    }
+
+    function applyState(st) {
+        if (!st) return
+        var wasPaired = paired
+        paired = !!st.paired
+        connected = !!st.connected
+        selfJID = st.self_jid || ""
+        selfName = st.self_name || ""
+        qrCode = st.qr_code || ""
+        pairingCode = st.pairing_code || ""
+        statusText = st.status_text || ""
+        lastError = st.last_error || ""
+        if (st.total_unread !== undefined) {
+            totalUnread = st.total_unread
+        }
+        if (st.voip_enabled !== undefined) {
+            voipEnabled = !!st.voip_enabled
+        }
+        if (qrCode !== "") {
+            qrSeq += 1
+        }
+        if (!paired && !_switchedToMain) {
+            // Open PairingPage on top if not paired yet
+            if (pageStack.currentPage && pageStack.currentPage.objectName !== "PairingPage") {
+                pageStack.push(Qt.resolvedUrl("pages/PairingPage.qml"))
+            }
+        } else if (paired && !wasPaired) {
+            _switchedToMain = true
+            if (pageStack.currentPage && pageStack.currentPage.objectName === "PairingPage") {
+                pageStack.pop()
+            }
+            chatsChanged()
+        }
+    }
+
+    function applyCall(snap) {
+        if (!snap) return
+        var wasActive = activeCall && activeCall.active
+        activeCall = snap
+        callStateChanged(snap)
+        if (snap.active && !wasActive && !callPageOpen) {
+            openCallPage()
+        }
+    }
+
+    function openCallPage() {
+        if (callPageOpen) return
+        callPageOpen = true
+        pageStack.push(Qt.resolvedUrl("pages/CallPage.qml"))
+    }
+
+    function startVoiceCall(target) {
+        apiCall("start_call", [target, false], function(res) {
+            if (res && res.ok && res.call) {
+                applyCall(res.call)
+                openCallPage()
+            } else {
+                showError((res && res.error) ? ("Błąd połączenia: " + res.error) : "Nie udało się rozpocząć połączenia")
+            }
+        })
+    }
+
+    function startVideoCall(target) {
+        apiCall("start_call", [target, true], function(res) {
+            if (res && res.ok && res.call) {
+                applyCall(res.call)
+                openCallPage()
+            } else {
+                showError((res && res.error) ? ("Błąd połączenia wideo: " + res.error) : "Nie udało się rozpocząć połączenia wideo")
+            }
+        })
+    }
+
+    function startGroupCall(groupJid, video) {
+        apiCall("start_group_call", [groupJid, [], !!video], function(res) {
+            if (res && res.ok && res.call) {
+                applyCall(res.call)
+                openCallPage()
+            } else {
+                showError((res && res.error) ? ("Błąd połączenia grupowego: " + res.error) : "Nie udało się rozpocząć połączenia grupowego")
+            }
+        })
+    }
+
+    function handleEvent(evt) {
+        if (!evt || !evt.type) return
+        var t = evt.type
+        var d = evt.data
+        if (t === "state") {
+            applyState(d)
+        } else if (t === "qr") {
+            qrCode = d.code || ""
+            qrSeq += 1
+        } else if (t === "chat_updated") {
+            chatsChanged()
+        } else if (t === "message") {
+            messageReceived(d)
+            chatsChanged()
+        } else if (t === "message_updated") {
+            messageUpdated(d)
+        } else if (t === "status_updated") {
+            statusesChanged()
+        } else if (t === "call") {
+            applyCall(d)
+        } else if (t === "call_log_updated") {
+            callLogsChanged()
+        } else if (t === "typing") {
+            var map = typingMap
+            if (d.state === "paused") {
+                delete map[d.chat_jid]
+            } else {
+                map[d.chat_jid] = d
+            }
+            typingMap = map
+            typingChanged(d.chat_jid || "")
+        } else if (t === "presence") {
+            var pmap = presenceMap
+            pmap[d.jid] = d
+            presenceMap = pmap
+            presenceChanged(d.jid || "")
+        }
+    }
+
+    function mediaUrl(relPath) {
+        if (!relPath) return ""
+        return "file://" + dataDir + "/media/" + relPath
+    }
+
+    function avatarUrl(relPath) {
+        if (!relPath) return ""
+        return "file://" + dataDir + "/avatars/" + relPath
+    }
+
+    function typingTextFor(chatJid) {
+        var info = typingMap[chatJid]
+        if (!info) return ""
+        if (info.state === "recording") {
+            return "nagrywa głosówkę…"
+        }
+        if (info.state === "composing") {
+            return "pisze…"
+        }
+        return ""
+    }
+
+    // Floating error banner for call / network errors
+    Rectangle {
+        visible: appWindow.errorToast !== ""
+        z: 999
+        anchors {
+            left: parent.left
+            right: parent.right
+            bottom: parent.bottom
+            margins: Theme.paddingMedium
+            bottomMargin: Theme.paddingLarge * 2
+        }
+        height: toastLbl.implicitHeight + Theme.paddingMedium * 2
+        radius: Theme.paddingSmall
+        color: Theme.rgba("#B71C1C", 0.94)
+        border.color: "#FF8A80"
+        border.width: 1
+
+        Label {
+            id: toastLbl
+            anchors {
+                left: parent.left
+                right: parent.right
+                verticalCenter: parent.verticalCenter
+                margins: Theme.paddingMedium
+            }
+            text: appWindow.errorToast
+            font.pixelSize: Theme.fontSizeSmall
+            color: "#FFFFFF"
+            wrapMode: Text.Wrap
+            horizontalAlignment: Text.AlignHCenter
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            onClicked: appWindow.errorToast = ""
+        }
+    }
+}

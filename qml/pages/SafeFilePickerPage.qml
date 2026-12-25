@@ -1,0 +1,109 @@
+import QtQuick 2.0
+import Sailfish.Silica 1.0
+import "../i18n.js" as Helpers
+
+Page {
+    id: pickerPage
+
+    property string mode: "all" // all, image, video, audio
+    property string currentPath: ""
+    property string parentPath: ""
+
+    signal fileSelected(string filePath)
+
+    ListModel { id: filesModel }
+
+    function loadDir(path) {
+        appWindow.apiCall("list_directory", [path || "", mode], function(res) {
+            if (!res || !res.ok) return
+            currentPath = res.path || ""
+            parentPath = res.parent || ""
+            filesModel.clear()
+            var entries = res.entries || []
+            for (var i = 0; i < entries.length; i++) {
+                filesModel.append(entries[i])
+            }
+        })
+    }
+
+    Component.onCompleted: loadDir("")
+
+    SilicaListView {
+        anchors.fill: parent
+        model: filesModel
+
+        PullDownMenu {
+            MenuItem {
+                text: "Zdjęcia (~/Pictures)"
+                onClicked: loadDir("~/Pictures")
+            }
+            MenuItem {
+                text: "Pobrane (~/Downloads)"
+                onClicked: loadDir("~/Downloads")
+            }
+            MenuItem {
+                text: "Katalog domowy (~)"
+                onClicked: loadDir("~")
+            }
+            MenuItem {
+                visible: parentPath !== ""
+                text: "Katalog wyżej (..)"
+                onClicked: loadDir(parentPath)
+            }
+        }
+
+        header: PageHeader {
+            title: mode === "image" ? "Wybierz zdjęcie" : (mode === "video" ? "Wybierz wideo" : "Wybierz plik")
+            description: currentPath
+        }
+
+        delegate: BackgroundItem {
+            width: pickerPage.width
+            height: Theme.itemSizeMedium
+            onClicked: {
+                if (model.is_dir) {
+                    loadDir(model.path)
+                } else {
+                    pickerPage.fileSelected(model.path)
+                    pageStack.pop()
+                }
+            }
+
+            Row {
+                anchors {
+                    left: parent.left
+                    right: parent.right
+                    leftMargin: Theme.horizontalPageMargin
+                    rightMargin: Theme.horizontalPageMargin
+                    verticalCenter: parent.verticalCenter
+                }
+                spacing: Theme.paddingMedium
+
+                Label {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: model.is_dir ? "📁" : "📎"
+                    font.pixelSize: Theme.fontSizeMedium
+                }
+
+                Column {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width - Theme.paddingLarge * 3
+                    Label {
+                        text: model.name
+                        font.pixelSize: Theme.fontSizeSmall
+                        truncationMode: TruncationMode.Fade
+                        width: parent.width
+                    }
+                    Label {
+                        visible: !model.is_dir
+                        text: Helpers.formatSize(model.size)
+                        font.pixelSize: Theme.fontSizeTiny
+                        color: Theme.secondaryColor
+                    }
+                }
+            }
+        }
+
+        VerticalScrollDecorator {}
+    }
+}

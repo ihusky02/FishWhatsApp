@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=FishWhatsApp
+Comment=Native Sailfish OS WhatsApp client with VoIP audio/video calls
+Icon=harbour-fishwhatsapp
+Exec=sailfish-qml harbour-fishwhatsapp
+Categories=Network;Chat;
+
+[X-Sailjail]
+Sandboxing=Disabled
+OrganizationName=org.fishwhatsapp
+ApplicationName=FishWhatsApp

@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""PyOtherSide bridge between Sailfish OS Silica QML and harbour-fishwhatsappd."""
+
+import http.client
+import json
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+try:
+    import pyotherside
+except ImportError:
+    pyotherside = None
+
+BASE_URL = os.environ.get("FISHWHATSAPP_URL", "http://127.0.0.1:18745")
+_PARSED_URL = urllib.parse.urlparse(BASE_URL)
+_HTTP_HOST = _PARSED_URL.hostname or "127.0.0.1"
+_HTTP_PORT = _PARSED_URL.port or 18745
+DATA_DIR = os.path.expanduser("~/.local/share/harbour-fishwhatsapp")
+
+_sse_started = False
+_sse_lock = threading.Lock()
+_http_local = threading.local()
+_rec_lock = threading.Lock()
+_rec_proc = None
+_rec_path = ""
+_rec_started_at = 0.0
+
+
+def _emit(name, payload):
+    if pyotherside is not None:
+        pyotherside.send(name, payload)
+
+
+def _get_conn(timeout):
+    conn = getattr(_http_local, "conn", None)
+    if conn is None:
+        conn = http.client.HTTPConnection(_HTTP_HOST, _HTTP_PORT, timeout=timeout)
+        _http_local.conn = conn
+    else:
+        conn.timeout = timeout
+        if conn.sock is not None:
+            try:
+                conn.sock.settimeout(timeout)
+            except Exception:
+                pass
+    return conn
+
+
+def _reset_conn():
+    conn = getattr(_http_local, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _http_local.conn = None
+
+
+def _request(method, path, payload=None, timeout=20):
+    data = None
+    headers = {"Accept": "application/json", "Connection": "keep-alive"}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    for attempt in range(2):
+        try:
+            conn = _get_conn(timeout)
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            if resp.status >= 400:
+                try:
+                    err_body = json.loads(raw)
+                    if isinstance(err_body, dict):
+                        err_body.setdefault("ok", False)
+                        return err_body
+                except Exception:
+                    pass
+                return {"ok": False, "error": f"HTTP {resp.status}: {resp.reason}"}
+            if not raw:
+                return {"ok": True}
+            return json.loads(raw)
+        except Exception as e:
+            _reset_conn()
+            if attempt == 0:
+                continue
+            return {"ok": False, "error": str(e)}
+
+
+def get_data_dir():
+    return DATA_DIR
+
+
+def ensure_daemon():
+    """Ensure harbour-fishwhatsappd is running locally."""
+    res = _request("GET", "/api/health", timeout=2)
+    if res.get("ok"):
+        return res
+
+    # Try systemd --user first
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "start", "harbour-fishwhatsappd.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+            check=False,
+        )
+    except Exception:
+        pass
+
+    for _ in range(10):
+        time.sleep(0.3)
+        res = _request("GET", "/api/health", timeout=2)
+        if res.get("ok"):
+            return res
+
+    # Direct fallback launch
+    daemon_bin = "/usr/bin/harbour-fishwhatsappd"
+    if os.path.exists(daemon_bin):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            log_file = open(os.path.join(DATA_DIR, "daemon.log"), "a")
+            subprocess.Popen(
+                [daemon_bin],
+                stdout=log_file,
+                stderr=log_file,
+                start_new_session=True,
+            )
+        except Exception as e:
+            return {"ok": False, "error": f"Nie udało się uruchomić demona: {e}"}
+
+    for _ in range(15):
+        time.sleep(0.35)
+        res = _request("GET", "/api/health", timeout=2)
+        if res.get("ok"):
+            return res
+
+    return {"ok": False, "error": "Demon harbour-fishwhatsappd nie odpowiada"}
+
+
+def _sse_loop():
+    while True:
+        try:
+            req = urllib.request.Request(
+                BASE_URL + "/api/events",
+                headers={"Accept": "text/event-stream"},
+            )
+            with urllib.request.urlopen(req, timeout=None) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str:
+                        continue
+                    try:
+                        evt = json.loads(data_str)
+                        _emit("wa_event", evt)
+                    except Exception:
+                        pass
+        except Exception:
+            time.sleep(1.5)
+
+
+def init_bridge():
+    global _sse_started
+    health = ensure_daemon()
+    with _sse_lock:
+        if not _sse_started:
+            _sse_started = True
+            t = threading.Thread(target=_sse_loop, daemon=True)
+            t.start()
+    return health
+
+
+# --- Session & Pairing ---
+
+def get_health():
+    return _request("GET", "/api/health", timeout=4)
+
+
+def get_state():
+    return _request("GET", "/api/state", timeout=5)
+
+
+def start_qr():
+    return _request("POST", "/api/pair/qr", {})
+
+
+def pair_phone(phone):
+    return _request("POST", "/api/pair/phone", {"phone": str(phone)}, timeout=30)
+
+
+def reconnect():
+    return _request("POST", "/api/reconnect", {})
+
+
+def logout():
+    return _request("POST", "/api/logout", {}, timeout=15)
+
+
+def set_app_active(active):
+    return _request("POST", "/api/presence", {"active": bool(active)}, timeout=5)
+
+
+def set_voip_enabled(enabled):
+    return _request("POST", "/api/settings/voip", {"enabled": bool(enabled)}, timeout=5)
+
+
+def manual_sync():
+    return _request("POST", "/api/sync", {}, timeout=10)
+
+
+# --- Chats & Contacts ---
+
+def list_chats(archived=False, query=""):
+    qs = urllib.parse.urlencode({"archived": "1" if archived else "0", "q": query or ""})
+    return _request("GET", f"/api/chats?{qs}")
+
+
+def get_chat_info(jid):
+    qs = urllib.parse.urlencode({"jid": jid})
+    return _request("GET", f"/api/chat/info?{qs}")
+
+
+def set_chat_flags(jid, archived=None, pinned=None, muted_until=None):
+    body = {"jid": jid}
+    if archived is not None:
+        body["archived"] = bool(archived)
+    if pinned is not None:
+        body["pinned"] = bool(pinned)
+    if muted_until is not None:
+        body["muted_until"] = int(muted_until)
+    return _request("POST", "/api/chat/flags", body)
+
+
+def mark_read(jid):
+    return _request("POST", "/api/chat/read", {"jid": jid})
+
+
+def send_typing(jid, state):
+    return _request("POST", "/api/chat/typing", {"jid": jid, "state": state}, timeout=5)
+
+
+def list_contacts(query=""):
+    qs = urllib.parse.urlencode({"q": query or ""})
+    return _request("GET", f"/api/contacts?{qs}")
+
+
+def create_group(name, participants):
+    return _request("POST", "/api/groups/create", {"name": name, "participants": list(participants)}, timeout=20)
+
+
+# --- Messages & Media ---
+
+def list_messages(jid, limit=80, before=0):
+    qs = urllib.parse.urlencode({"jid": jid, "limit": int(limit), "before": int(before)})
+    return _request("GET", f"/api/messages?{qs}")
+
+
+def search_messages(query):
+    qs = urllib.parse.urlencode({"q": query or ""})
+    return _request("GET", f"/api/messages/search?{qs}")
+
+
+def send_text(jid, text, quote_id=""):
+    return _request("POST", "/api/messages/send", {"jid": jid, "text": text, "quote_id": quote_id or ""}, timeout=25)
+
+
+def send_media(jid, file_path, media_kind="", caption="", duration_sec=0, ptt=False):
+    return _request(
+        "POST",
+        "/api/messages/send_media",
+        {
+            "jid": jid,
+            "file_path": file_path,
+            "media_kind": media_kind or "",
+            "caption": caption or "",
+            "duration_sec": int(duration_sec or 0),
+            "ptt": bool(ptt),
+        },
+        timeout=90,
+    )
+
+
+def edit_message(jid, msg_id, text):
+    return _request("POST", "/api/messages/edit", {"jid": jid, "msg_id": msg_id, "text": text})
+
+
+def revoke_message(jid, msg_id):
+    return _request("POST", "/api/messages/revoke", {"jid": jid, "msg_id": msg_id})
+
+
+def react_message(jid, msg_id, emoji):
+    return _request("POST", "/api/messages/react", {"jid": jid, "msg_id": msg_id, "emoji": emoji})
+
+
+def download_media(jid, msg_id):
+    return _request("POST", "/api/messages/download", {"jid": jid, "msg_id": msg_id}, timeout=90)
+
+
+def save_media_to_gallery(rel_path, media_type="image"):
+    src = os.path.join(DATA_DIR, "media", os.path.basename(rel_path))
+    if not os.path.exists(src):
+        return {"ok": False, "error": "Plik nie został jeszcze pobrany"}
+    if media_type == "image":
+        dst_dir = os.path.expanduser("~/Pictures/FishWhatsApp")
+    elif media_type == "video":
+        dst_dir = os.path.expanduser("~/Videos/FishWhatsApp")
+    else:
+        dst_dir = os.path.expanduser("~/Downloads/FishWhatsApp")
+    os.makedirs(dst_dir, exist_ok=True)
+    dst = os.path.join(dst_dir, os.path.basename(src))
+    shutil.copy2(src, dst)
+    return {"ok": True, "path": dst}
+
+
+# --- Statuses ---
+
+def list_statuses():
+    return _request("GET", "/api/statuses")
+
+
+def post_status(text="", file_path="", bg_color="#128C7E"):
+    return _request(
+        "POST",
+        "/api/statuses/post",
+        {"text": text or "", "file_path": file_path or "", "bg_color": bg_color or "#128C7E"},
+        timeout=60,
+    )
+
+
+def mark_status_viewed(status_id):
+    return _request("POST", "/api/statuses/view", {"id": status_id})
+
+
+# --- VoIP Calls ---
+
+def list_calls():
+    return _request("GET", "/api/calls")
+
+
+def get_call_state():
+    return _request("GET", "/api/call/state")
+
+
+def start_call(target, video=False):
+    return _request("POST", "/api/call/start", {"target": target, "video": bool(video)}, timeout=25)
+
+
+def start_group_call(group_jid="", targets=None, video=False):
+    return _request(
+        "POST",
+        "/api/call/start",
+        {"group_jid": group_jid or "", "targets": list(targets or []), "video": bool(video)},
+        timeout=25,
+    )
+
+
+def answer_call():
+    return _request("POST", "/api/call/answer", {})
+
+
+def reject_call():
+    return _request("POST", "/api/call/reject", {})
+
+
+def hangup_call():
+    return _request("POST", "/api/call/hangup", {})
+
+
+def set_call_muted(muted):
+    return _request("POST", "/api/call/mute", {"muted": bool(muted)})
+
+
+def set_call_route(route):
+    return _request("POST", "/api/call/route", {"route": route})
+
+
+def set_call_video(enabled=True, accept=False):
+    return _request("POST", "/api/call/video", {"enabled": bool(enabled), "accept": bool(accept)})
+
+
+def send_call_reaction(emoji):
+    return _request("POST", "/api/call/react", {"emoji": emoji})
+
+
+def set_call_hand(raised):
+    return _request("POST", "/api/call/hand", {"raised": bool(raised)})
+
+
+def add_call_participant(target):
+    return _request("POST", "/api/call/add_participant", {"target": target})
+
+
+# --- Voice Note (PTT) Recording ---
+
+def start_voice_record():
+    global _rec_proc, _rec_path, _rec_started_at
+    with _rec_lock:
+        if _rec_proc is not None:
+            return {"ok": False, "error": "Nagrywanie już trwa"}
+        tmp_dir = os.path.join(DATA_DIR, "tmp")
+        os.makedirs(tmp_dir, exist_ok=True)
+        ts = int(time.time() * 1000)
+
+        gst = shutil.which("gst-launch-1.0")
+        parec = shutil.which("parec")
+        if gst:
+            out_path = os.path.join(tmp_dir, f"ptt_{ts}.ogg")
+            cmd = [
+                gst, "-e", "-q",
+                "pulsesrc", "device=source.primary_input", "!",
+                "audioconvert", "!", "audioresample", "!",
+                "opusenc", "bitrate=24000", "!",
+                "oggmux", "!",
+                "filesink", f"location={out_path}",
+            ]
+        elif parec:
+            out_path = os.path.join(tmp_dir, f"ptt_{ts}.wav")
+            cmd = [
+                parec,
+                "--file-format=wav",
+                "--rate=16000",
+                "--channels=1",
+                "-d", "source.primary_input",
+                out_path,
+            ]
+        else:
+            return {"ok": False, "error": "Brak gst-launch-1.0 oraz parec do nagrywania"}
+
+        try:
+            _rec_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _rec_path = out_path
+            _rec_started_at = time.time()
+            return {"ok": True, "path": out_path}
+        except Exception as e:
+            _rec_proc = None
+            return {"ok": False, "error": str(e)}
+
+
+def stop_voice_record():
+    global _rec_proc, _rec_path, _rec_started_at
+    with _rec_lock:
+        proc = _rec_proc
+        path = _rec_path
+        dur = max(1, int(round(time.time() - _rec_started_at))) if _rec_started_at else 1
+        _rec_proc = None
+        _rec_path = ""
+        _rec_started_at = 0.0
+
+    if proc is None:
+        return {"ok": False, "error": "Brak aktywnego nagrania"}
+    try:
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+    if not path or not os.path.exists(path) or os.path.getsize(path) < 100:
+        return {"ok": False, "error": "Nagranie jest puste"}
+    return {"ok": True, "path": path, "duration": dur}
+
+
+def cancel_voice_record():
+    res = stop_voice_record()
+    p = res.get("path", "")
+    if p and os.path.exists(p):
+        try:
+            os.remove(p)
+        except Exception:
+            pass
+    return {"ok": True}
+
+
+# --- Safe File Picker ---
+
+def list_directory(path="", mode="all"):
+    if not path:
+        if mode == "image":
+            path = os.path.expanduser("~/Pictures")
+        elif mode == "video":
+            path = os.path.expanduser("~/Videos")
+        elif mode == "audio":
+            path = os.path.expanduser("~/Music")
+        else:
+            path = os.path.expanduser("~")
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isdir(path):
+        path = os.path.expanduser("~")
+
+    img_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+    vid_exts = {".mp4", ".mov", ".mkv", ".webm", ".3gp"}
+    aud_exts = {".ogg", ".opus", ".mp3", ".m4a", ".wav", ".flac", ".aac"}
+
+    entries = []
+    try:
+        for name in sorted(os.listdir(path), key=lambda s: s.lower()):
+            if name.startswith("."):
+                continue
+            full = os.path.join(path, name)
+            is_dir = os.path.isdir(full)
+            if not is_dir:
+                ext = os.path.splitext(name)[1].lower()
+                if mode == "image" and ext not in img_exts:
+                    continue
+                if mode == "video" and ext not in vid_exts:
+                    continue
+                if mode == "audio" and ext not in aud_exts:
+                    continue
+            try:
+                size = 0 if is_dir else os.path.getsize(full)
+                mtime = int(os.path.getmtime(full))
+            except Exception:
+                size = 0
+                mtime = 0
+            entries.append({
+                "name": name,
+                "path": full,
+                "is_dir": is_dir,
+                "size": size,
+                "mtime": mtime,
+            })
+    except Exception as e:
+        return {"ok": False, "error": str(e), "path": path, "entries": []}
+
+    entries.sort(key=lambda x: (not x["is_dir"], -x["mtime"] if not x["is_dir"] else 0, x["name"].lower()))
+    parent = os.path.dirname(path) if path != "/" else ""
+    return {"ok": True, "path": path, "parent": parent, "entries": entries}
