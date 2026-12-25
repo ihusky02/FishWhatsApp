@@ -176,6 +176,7 @@ func (v *VoIPManager) Shutdown() {
 	v.stopMediaLocked()
 	v.stopEndToneLocked()
 	v.mu.Unlock()
+	v.restoreDefaultAudioProfile()
 }
 
 func (v *VoIPManager) Snapshot() CallSnapshot {
@@ -665,7 +666,7 @@ func (v *VoIPManager) finalizeCall(call *meowcaller.Call, reason string) {
 
 	_ = v.store.UpsertCallLog(cl)
 	if strings.EqualFold(reason, "hangup") || strings.EqualFold(reason, "rejected") && prevDirection == "incoming" {
-		v.setPulsePort("output-speaker")
+		v.restoreDefaultAudioProfile()
 	} else {
 		go v.playEndTone(prevRoute, reason, wasAnswered)
 	}
@@ -760,6 +761,7 @@ func (v *VoIPManager) SetAudioRoute(route string) error {
 
 	v.mu.Lock()
 	v.snap.AudioRoute = route
+	hasCall := v.currentCall != nil
 	var pids []int
 	if v.spkCmd != nil && v.spkCmd.Process != nil {
 		pids = append(pids, v.spkCmd.Process.Pid)
@@ -769,10 +771,13 @@ func (v *VoIPManager) SetAudioRoute(route string) error {
 	}
 	v.mu.Unlock()
 
+	if hasCall {
+		v.setPulseCardProfile("communication")
+	}
 	for _, pid := range pids {
 		v.movePIDToPrimaryOutput(pid)
 	}
-	v.setPulsePort(port)
+	v.setPulsePortForced(port)
 	v.emit()
 	return nil
 }
@@ -862,6 +867,16 @@ func pactlCommand(args ...string) *exec.Cmd {
 	return cmd
 }
 
+func (v *VoIPManager) setPulseCardProfile(profile string) {
+	if _, err := exec.LookPath("pactl"); err != nil {
+		return
+	}
+	cmd := pactlCommand("set-card-profile", "droid_card.primary", profile)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		log.Printf("[voip] pactl set-card-profile %s failed: %v (%s)", profile, err, strings.TrimSpace(string(out)))
+	}
+}
+
 func (v *VoIPManager) setPulsePort(port string) {
 	if _, err := exec.LookPath("pactl"); err != nil {
 		return
@@ -870,6 +885,27 @@ func (v *VoIPManager) setPulsePort(port string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		log.Printf("[voip] pactl set-sink-port %s failed: %v (%s)", port, err, strings.TrimSpace(string(out)))
 	}
+}
+
+// setPulsePortForced bounces sink.primary_output through output-parking before setting port.
+// On Sailfish OS droid-hal devices (e.g. Fairphone 5 dual Awinic smart amps), sink.deep_buffer
+// can switch the hardware amplifier mixer into stereo "Music" speaker mode without updating
+// sink.primary_output's cached port name; bouncing through output-parking guarantees PulseAudio
+// calls droid-hal set_port() so the top amplifier actually loads the quiet "Receiver" profile
+// and powers off the bottom loudspeaker.
+func (v *VoIPManager) setPulsePortForced(port string) {
+	if _, err := exec.LookPath("pactl"); err != nil {
+		return
+	}
+	if port != "output-parking" {
+		_ = pactlCommand("set-sink-port", "sink.primary_output", "output-parking").Run()
+	}
+	v.setPulsePort(port)
+}
+
+func (v *VoIPManager) restoreDefaultAudioProfile() {
+	v.setPulseCardProfile("default")
+	v.setPulsePort("output-speaker")
 }
 
 func (v *VoIPManager) currentPulsePort() string {
@@ -920,20 +956,21 @@ func parsePrimaryOutputSinkID(output string) string {
 // movePIDToPrimaryOutput moves the PulseAudio sink-input owned by pid onto sink.primary_output.
 // On Sailfish OS, module-policy-enforcement matches `exe = pacat -> group = player` and moves
 // pacat streams to sink.deep_buffer unless explicitly pinned back to sink.primary_output.
-func (v *VoIPManager) movePIDToPrimaryOutput(pid int) bool {
+// Returns (found, moved).
+func (v *VoIPManager) movePIDToPrimaryOutput(pid int) (bool, bool) {
 	if pid <= 0 {
-		return false
+		return false, false
 	}
 	if _, err := exec.LookPath("pactl"); err != nil {
-		return false
+		return false, false
 	}
 	out, err := pactlCommand("list", "sink-inputs").Output()
 	if err != nil {
-		return false
+		return false, false
 	}
 	idx, curSink, ok := parseSinkInputForPID(string(out), pid)
 	if !ok || idx == "" {
-		return false
+		return false, false
 	}
 	primaryID := ""
 	if sinksOut, serr := pactlCommand("list", "short", "sinks").Output(); serr == nil {
@@ -942,17 +979,23 @@ func (v *VoIPManager) movePIDToPrimaryOutput(pid int) bool {
 	if primaryID == "" || curSink != primaryID {
 		if mOut, merr := pactlCommand("move-sink-input", idx, "sink.primary_output").CombinedOutput(); merr != nil {
 			log.Printf("[voip] pactl move-sink-input %s -> sink.primary_output failed: %v (%s)", idx, merr, strings.TrimSpace(string(mOut)))
-		} else {
-			log.Printf("[voip] pinned sink-input #%s (pid=%d) to sink.primary_output (was sink=%s)", idx, pid, curSink)
+			return true, false
 		}
+		log.Printf("[voip] pinned sink-input #%s (pid=%d) to sink.primary_output (was sink=%s)", idx, pid, curSink)
+		return true, true
 	}
-	return true
+	return true, false
 }
 
 // pinStreamToPrimaryOutput waits briefly for a newly spawned pacat stream to appear in
-// PulseAudio, moves it onto sink.primary_output, and applies the desired earpiece/speaker port.
-func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, overridePort string) {
+// PulseAudio, moves it onto sink.primary_output, and forces the Qualcomm/droid-hal port switch
+// (in communication profile) so earpiece mode uses the hardware Receiver amplifier instead of
+// staying stuck in stereo Music speaker mode.
+func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, overridePort string, onPinned func()) {
 	if pid <= 0 {
+		if onPinned != nil {
+			onPinned()
+		}
 		return
 	}
 	portToApply := func() string {
@@ -963,39 +1006,49 @@ func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, ove
 	}
 
 	delays := []time.Duration{
-		40 * time.Millisecond,
-		70 * time.Millisecond,
+		15 * time.Millisecond,
+		25 * time.Millisecond,
+		35 * time.Millisecond,
+		50 * time.Millisecond,
+		75 * time.Millisecond,
 		100 * time.Millisecond,
-		120 * time.Millisecond,
 		150 * time.Millisecond,
 		200 * time.Millisecond,
 		250 * time.Millisecond,
-		300 * time.Millisecond,
 	}
 	pinned := false
 	for _, d := range delays {
 		select {
 		case <-ctx.Done():
+			if onPinned != nil {
+				onPinned()
+			}
 			return
 		case <-time.After(d):
 		}
-		if v.movePIDToPrimaryOutput(pid) {
-			v.setPulsePort(portToApply())
+		if found, _ := v.movePIDToPrimaryOutput(pid); found {
+			v.setPulsePortForced(portToApply())
 			pinned = true
 			break
 		}
 	}
+	if onPinned != nil {
+		onPinned()
+	}
 	if !pinned {
 		return
 	}
-	// One follow-up check after 300ms in case policy-enforcement re-routed on stream resume
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(300 * time.Millisecond):
-	}
-	if v.movePIDToPrimaryOutput(pid) {
-		v.setPulsePort(portToApply())
+	// Follow-up verification in case policy-enforcement re-routed on stream resume;
+	// only re-bounce the hardware port if the stream was actually moved off primary_output.
+	for _, wait := range []time.Duration{350 * time.Millisecond, 900 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		if found, moved := v.movePIDToPrimaryOutput(pid); found && moved {
+			v.setPulsePortForced(portToApply())
+		}
 	}
 }
 
@@ -1083,6 +1136,8 @@ func (v *VoIPManager) startRingback(call *meowcaller.Call, route string) {
 		return
 	}
 
+	v.setPulseCardProfile("communication")
+
 	v.mu.Lock()
 	if v.currentCall != call || v.audioStarted {
 		v.mu.Unlock()
@@ -1119,8 +1174,8 @@ func (v *VoIPManager) startRingback(call *meowcaller.Call, route string) {
 	v.mu.Unlock()
 
 	go logCmdStderr("pacat-ringback", stderr)
-	v.setPulsePort(pulsePortForRoute(route))
-	go v.pinStreamToPrimaryOutput(ringCtx, pid, "")
+	pinnedCh := make(chan struct{})
+	go v.pinStreamToPrimaryOutput(ringCtx, pid, "", func() { close(pinnedCh) })
 	log.Printf("[voip] outgoing ringback tone started (route=%s, pid=%d)", route, pid)
 
 	go func() {
@@ -1130,6 +1185,16 @@ func (v *VoIPManager) startRingback(call *meowcaller.Call, route string) {
 		}()
 		const sampleRate = 16000
 		const chunkSamples = 320 // 20 ms
+		// Prime PulseAudio with 20ms of silence and wait briefly until the stream is pinned to
+		// sink.primary_output + earpiece Receiver mode before emitting the first audible tone.
+		_, _ = stdin.Write(pcmFloat32ToBytes(make([]float32, chunkSamples)))
+		select {
+		case <-pinnedCh:
+		case <-ringCtx.Done():
+			return
+		case <-time.After(300 * time.Millisecond):
+		}
+
 		cycle := buildRingbackCycle(sampleRate)
 		offset := 0
 
@@ -1219,10 +1284,11 @@ func (v *VoIPManager) playEndTone(route string, reason string, wasAnswered bool)
 		noActiveCall := v.currentCall == nil
 		v.mu.Unlock()
 		if noActiveCall {
-			v.setPulsePort("output-speaker")
+			v.restoreDefaultAudioProfile()
 		}
 	}()
 
+	v.setPulseCardProfile("communication")
 	cmd := exec.CommandContext(ctx, pacatPath,
 		"--playback",
 		"--format=float32le",
@@ -1241,8 +1307,19 @@ func (v *VoIPManager) playEndTone(route string, reason string, wasAnswered bool)
 		return
 	}
 	port := pulsePortForRoute(route)
-	v.setPulsePort(port)
-	go v.pinStreamToPrimaryOutput(ctx, cmd.Process.Pid, port)
+	pinnedCh := make(chan struct{})
+	go v.pinStreamToPrimaryOutput(ctx, cmd.Process.Pid, port, func() { close(pinnedCh) })
+
+	// Prime with 20ms silence until pinned to Receiver/Speaker port
+	_, _ = stdin.Write(pcmFloat32ToBytes(make([]float32, 320)))
+	select {
+	case <-pinnedCh:
+	case <-ctx.Done():
+		_ = stdin.Close()
+		_ = cmd.Wait()
+		return
+	case <-time.After(250 * time.Millisecond):
+	}
 
 	pcm := buildEndTonePCM(16000, wasAnswered)
 	_, _ = stdin.Write(pcmFloat32ToBytes(pcm))
@@ -1352,7 +1429,7 @@ func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
 	v.audioStarted = true
 	v.mu.Unlock()
 
-	v.setPulsePort(pulsePortForRoute(route))
+	v.setPulseCardProfile("communication")
 
 	// 1) Speaker output via pacat (float32le, 16000 Hz, mono, low latency)
 	if pacatPath, err := exec.LookPath("pacat"); err == nil {
@@ -1375,7 +1452,7 @@ func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
 				v.spkStdin = stdin
 				v.mu.Unlock()
 
-				go v.pinStreamToPrimaryOutput(audioCtx, spkCmd.Process.Pid, "")
+				go v.pinStreamToPrimaryOutput(audioCtx, spkCmd.Process.Pid, "", nil)
 
 				call.Receive(meowcaller.SinkFunc(func(pcm []float32) {
 					if len(pcm) == 0 {

@@ -11,6 +11,7 @@ import (
 type Notifier struct {
 	mu           sync.Mutex
 	conn         *dbus.Conn
+	sysConn      *dbus.Conn
 	ringEventID  uint32
 	ringActive   bool
 	callNotifID  uint32
@@ -26,9 +27,15 @@ func (n *Notifier) connect() {
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		log.Printf("[notify] session D-Bus unavailable: %v", err)
-		return
+	} else {
+		n.conn = conn
 	}
-	n.conn = conn
+	sysConn, err := dbus.ConnectSystemBus()
+	if err != nil {
+		log.Printf("[notify] system D-Bus unavailable: %v", err)
+	} else {
+		n.sysConn = sysConn
+	}
 }
 
 func (n *Notifier) ensureConn() *dbus.Conn {
@@ -42,6 +49,19 @@ func (n *Notifier) ensureConn() *dbus.Conn {
 		n.conn = conn
 	}
 	return n.conn
+}
+
+func (n *Notifier) ensureSystemConn() *dbus.Conn {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.sysConn == nil {
+		conn, err := dbus.ConnectSystemBus()
+		if err != nil {
+			return nil
+		}
+		n.sysConn = conn
+	}
+	return n.sysConn
 }
 
 func (n *Notifier) NotifyMessage(chatJID, title, body string) {
@@ -145,7 +165,11 @@ func (n *Notifier) StartRingtone() {
 	n.ringActive = true
 	n.mu.Unlock()
 
-	conn := n.ensureConn()
+	// On Sailfish OS, com.nokia.NonGraphicFeedback1.Backend lives on the system D-Bus.
+	conn := n.ensureSystemConn()
+	if conn == nil {
+		conn = n.ensureConn()
+	}
 	if conn == nil {
 		return
 	}
@@ -154,7 +178,10 @@ func (n *Notifier) StartRingtone() {
 		"media.audio": dbus.MakeVariant(true),
 	}
 	var eventID uint32
-	err := obj.Call("com.nokia.NonGraphicFeedback1.Play", 0, "ringtone", props).Store(&eventID)
+	err := obj.Call("com.nokia.NonGraphicFeedback1.Play", 0, "voip_ringtone", props).Store(&eventID)
+	if err != nil {
+		err = obj.Call("com.nokia.NonGraphicFeedback1.Play", 0, "ringtone", props).Store(&eventID)
+	}
 	if err != nil {
 		log.Printf("[notify] NGF ringtone failed: %v", err)
 		return
@@ -170,7 +197,10 @@ func (n *Notifier) StopRingtone() {
 	eventID := n.ringEventID
 	n.ringActive = false
 	n.ringEventID = 0
-	conn := n.conn
+	conn := n.sysConn
+	if conn == nil {
+		conn = n.conn
+	}
 	n.mu.Unlock()
 
 	if !active || conn == nil || eventID == 0 {

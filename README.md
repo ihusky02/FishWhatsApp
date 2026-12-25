@@ -10,6 +10,11 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ## What's New
 
+### `v0.1.2` — Hardware Earpiece Mode (`communication` Profile) & Incoming Ringtone D-Bus Fix
+
+- **True hardware handset earpiece mode (fixes loud speakerphone-like volume during calls):** Switches `droid_card.primary` to the `communication` profile (`AUDIO_MODE_IN_COMMUNICATION`) during active VoIP calls and bounces `sink.primary_output` through `output-parking` when applying the target port (`output-earpiece`, `output-speaker`, or `output-bluetooth_sco`). On dual-amplifier droid-hal devices (such as Fairphone 5), this forces the audio HAL to load the quiet handset `Receiver` amplifier profile and power off the bottom loudspeaker instead of staying stuck in stereo `Music` mode. Restores the `default` profile and `output-speaker` automatically when the call ends.
+- **Incoming call ringtone D-Bus fix:** Connects to the **system** D-Bus for `com.nokia.NonGraphicFeedback1.Backend` (`voip_ringtone` with `ringtone` fallback) instead of the session bus, fixing incoming VoIP ringtone playback on Sailfish OS.
+
 ### `v0.1.1` — VoIP Outgoing Ringback & Sailfish OS PulseAudio Routing Fix
 
 - **Outgoing VoIP ringback & call-end tones:** Added a pure-Go 16 kHz PCM tone synthesizer (`daemon/voip.go`) that plays a smooth 425 Hz outgoing ringback tone (1 s on / 3 s off) as soon as an outgoing call starts, stops immediately when the call is answered or ended, and plays a brief busy/rejected or remote-disconnect tone when the remote party declines or hangs up (covered by unit tests in `daemon/voip_audio_test.go`).
@@ -38,12 +43,12 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ### Option 1: From GitHub Release (on-device, no Go required)
 
-Download `FishWhatsApp-v0.1.1.tar.gz` and `FishWhatsApp-v0.1.1.tar.gz.sha256` from the Releases page, verify the checksum, and install:
+Download `FishWhatsApp-v0.1.2.tar.gz` and `FishWhatsApp-v0.1.2.tar.gz.sha256` from the Releases page, verify the checksum, and install:
 
 ```bash
-sha256sum -c FishWhatsApp-v0.1.1.tar.gz.sha256
-tar -xzf FishWhatsApp-v0.1.1.tar.gz
-cd FishWhatsApp-v0.1.1
+sha256sum -c FishWhatsApp-v0.1.2.tar.gz.sha256
+tar -xzf FishWhatsApp-v0.1.2.tar.gz
+cd FishWhatsApp-v0.1.2
 devel-su ./install.sh --local
 ```
 
@@ -64,9 +69,9 @@ Updating preserves your paired WhatsApp session, chat history, contacts, call lo
 3. Verify the checksum and run the local installer:
 
 ```bash
-sha256sum -c FishWhatsApp-v0.1.1.tar.gz.sha256
-tar -xzf FishWhatsApp-v0.1.1.tar.gz
-cd FishWhatsApp-v0.1.1
+sha256sum -c FishWhatsApp-v0.1.2.tar.gz.sha256
+tar -xzf FishWhatsApp-v0.1.2.tar.gz
+cd FishWhatsApp-v0.1.2
 devel-su ./install.sh --local
 ```
 

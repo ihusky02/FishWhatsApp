@@ -8,7 +8,7 @@ import "cover"
 ApplicationWindow {
     id: appWindow
 
-    property string appVersion: "0.1.1"
+    property string appVersion: "0.1.2"
     property string daemonUrl: "http://127.0.0.1:18745"
     property string dataDir: "/home/defaultuser/.local/share/harbour-fishwhatsapp"
 
