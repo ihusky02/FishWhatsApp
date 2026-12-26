@@ -473,6 +473,17 @@ func (a *APIServer) Routes() http.Handler {
 		_ = a.voip.SetAudioRoute(body.Route)
 		writeJSON(w, 200, map[string]any{"ok": true, "call": a.voip.Snapshot()})
 	})
+	mux.HandleFunc("/api/call/volume", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Volume int `json:"volume"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		_ = a.voip.SetCallVolume(body.Volume)
+		writeJSON(w, 200, map[string]any{"ok": true, "call": a.voip.Snapshot()})
+	})
 	mux.HandleFunc("/api/call/video", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Enabled bool `json:"enabled"`

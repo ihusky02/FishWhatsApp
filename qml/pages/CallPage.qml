@@ -1,14 +1,36 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
+import Nemo.Policy 1.0
 import "../i18n.js" as Helpers
 
 Page {
     id: callPage
     objectName: "CallPage"
+    focus: true
 
     property int liveSeconds: 0
     property int videoFrameSeq: 0
     property bool showReactions: false
+
+    function stepCallVolume(delta) {
+        var cur = Number(appWindow.activeCall.call_volume) || 42
+        var nxt = Math.max(15, Math.min(100, cur + delta))
+        appWindow.apiCall("set_call_volume", [nxt])
+    }
+
+    Keys.onVolumeUpPressed: stepCallVolume(8)
+    Keys.onVolumeDownPressed: stepCallVolume(-8)
+
+    Permissions {
+        enabled: callPage.status === PageStatus.Active && appWindow.activeCall.active
+        applicationClass: "call"
+        autoRelease: true
+        Resource {
+            id: volumeKeysResource
+            type: Resource.ScaleButton
+            optional: true
+        }
+    }
 
     Component.onCompleted: {
         appWindow.callPageOpen = true
@@ -300,7 +322,40 @@ Page {
         Column {
             visible: !(appWindow.activeCall.direction === "incoming" && appWindow.activeCall.phase === "ringing")
             width: parent.width
-            spacing: Theme.paddingLarge
+            spacing: Theme.paddingMedium
+
+            // In-call calibrated Earpiece / Speaker volume control (synced with hardware Volume keys)
+            Row {
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: parent.width
+                spacing: Theme.paddingSmall
+
+                IconButton {
+                    anchors.verticalCenter: parent.verticalCenter
+                    icon.source: "image://theme/icon-m-remove"
+                    onClicked: callPage.stepCallVolume(-8)
+                }
+
+                Slider {
+                    width: parent.width - Theme.iconSizeMedium * 2 - Theme.paddingSmall * 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    minimumValue: 15
+                    maximumValue: 100
+                    stepSize: 1
+                    value: Number(appWindow.activeCall.call_volume) || 42
+                    valueText: Math.round(value) + "%"
+                    label: appWindow.activeCall.audio_route === "speaker"
+                           ? appWindow.tr("call_volume_speaker")
+                           : appWindow.tr("call_volume_earpiece")
+                    onReleased: appWindow.apiCall("set_call_volume", [Math.round(value)])
+                }
+
+                IconButton {
+                    anchors.verticalCenter: parent.verticalCenter
+                    icon.source: "image://theme/icon-m-add"
+                    onClicked: callPage.stepCallVolume(8)
+                }
+            }
 
             Row {
                 anchors.horizontalCenter: parent.horizontalCenter

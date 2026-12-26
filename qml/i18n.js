@@ -123,6 +123,8 @@ var STRINGS = {
         camera_on: "Camera ON",
         video_btn: "Video",
         reaction_btn: "React",
+        call_volume_earpiece: "Earpiece volume",
+        call_volume_speaker: "Speaker volume",
 
         // SettingsPage
         section_account_connection: "Account & connection",
@@ -320,6 +322,8 @@ var STRINGS = {
         camera_on: "Kamera ON",
         video_btn: "Wideo",
         reaction_btn: "Reakcja",
+        call_volume_earpiece: "Głośność słuchawki",
+        call_volume_speaker: "Głośność głośnika",
 
         section_account_connection: "Konto i połączenie",
         label_status: "Status",

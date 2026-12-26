@@ -59,6 +59,14 @@ cp -a "${APP_DIR}/VERSION" "/usr/share/${APP_NAME}/VERSION"
 cp -a "${APP_DIR}/${APP_NAME}.desktop" "/usr/share/applications/${APP_NAME}.desktop"
 cp -a "${APP_DIR}/${DAEMON_NAME}.service" "/usr/lib/systemd/user/${DAEMON_NAME}.service"
 
+if [ -f "${APP_DIR}/pulse/60-fishwhatsapp.conf" ] && [ -d /etc/pulse/xpolicy.conf.d ]; then
+    install -m 0644 "${APP_DIR}/pulse/60-fishwhatsapp.conf" /etc/pulse/xpolicy.conf.d/60-fishwhatsapp.conf
+fi
+if [ -x /usr/bin/pacat ]; then
+    rm -f /usr/bin/fishwhatsapp-audio
+    ln /usr/bin/pacat /usr/bin/fishwhatsapp-audio 2>/dev/null || install -m 0755 /usr/bin/pacat /usr/bin/fishwhatsapp-audio
+fi
+
 if [ -f "${APP_DIR}/build/${DAEMON_NAME}" ]; then
     install -m 0755 "${APP_DIR}/build/${DAEMON_NAME}" "/usr/bin/${DAEMON_NAME}"
 fi

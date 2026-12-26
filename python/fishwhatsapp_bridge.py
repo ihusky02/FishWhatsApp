@@ -453,6 +453,10 @@ def set_call_route(route):
     return _request("POST", "/api/call/route", {"route": route})
 
 
+def set_call_volume(volume):
+    return _request("POST", "/api/call/volume", {"volume": int(volume)})
+
+
 def set_call_video(enabled=True, accept=False):
     return _request("POST", "/api/call/video", {"enabled": bool(enabled), "accept": bool(accept)})
 

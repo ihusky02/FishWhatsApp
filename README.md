@@ -10,6 +10,12 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ## What's New
 
+### `v0.1.4` — Native Sailfish OS Phone Call Audio Profile (`voicecall` / `policy.group = call`) & Calibrated Earpiece Volume
+
+- **Exact Sailfish OS cellular voice-call audio routing (`voicecall` profile + `policy.group = call`):** Switches `droid_card.primary` to the exact `voicecall` profile used by native Sailfish OS phone calls (`earpieceforcall`), forces `sink.primary_output` strictly onto `output-earpiece` (hardware `Receiver` amplifier only, bottom loudspeaker powered off) and `source.primary_input` onto `input-builtin_mic`, and installs a dedicated PulseAudio policy rule (`/etc/pulse/xpolicy.conf.d/60-fishwhatsapp.conf` + hardlinked `/usr/bin/fishwhatsapp-audio`) so FishWhatsApp call streams enter Sailfish OS's native `policy.group = call` on `sink.primary_output` from millisecond zero instead of being hijacked into the `player` / `sink.deep_buffer` media group.
+- **Native Sailfish OHM `call` audio resource (`Nemo.Policy`):** Acquires `applicationClass: "call"` (`AudioPlayback` + `AudioRecorder`) while a call is active, corking background media and integrating cleanly with Sailfish OS call audio policy.
+- **Calibrated separate Earpiece & Speaker call volumes + hardware Volume keys:** Applies natural handset earpiece gain (`42%` default + `-5.2 dB` earpiece headroom) separately from hands-free speaker volume (`78%` default), persisted across calls, with live control via both the phone's physical Volume Up/Down keys (`Resource.ScaleButton`) and an on-screen in-call volume slider (`POST /api/call/volume`).
+
 ### `v0.1.3` — Automatic System Language Detection & Full Bilingual UI (EN / PL)
 
 - **Automatic Sailfish OS locale detection across all layers:** FishWhatsApp now automatically detects the active Sailfish OS system language (`LC_ALL` / `LC_MESSAGES` / `LANG` / `LANGUAGE` → `~/.config/locale.conf` → `/etc/locale.conf` → `Qt.locale().name`) across the QML UI, PyOtherSide bridge, and Go background daemon (`daemon/locale.go`, covered by unit tests in `daemon/locale_test.go`).
@@ -49,12 +55,12 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ### Option 1: From GitHub Release (on-device, no Go required)
 
-Download `FishWhatsApp-v0.1.3.tar.gz` and `FishWhatsApp-v0.1.3.tar.gz.sha256` from the Releases page, verify the checksum, and install:
+Download `FishWhatsApp-v0.1.4.tar.gz` and `FishWhatsApp-v0.1.4.tar.gz.sha256` from the Releases page, verify the checksum, and install:
 
 ```bash
-sha256sum -c FishWhatsApp-v0.1.3.tar.gz.sha256
-tar -xzf FishWhatsApp-v0.1.3.tar.gz
-cd FishWhatsApp-v0.1.3
+sha256sum -c FishWhatsApp-v0.1.4.tar.gz.sha256
+tar -xzf FishWhatsApp-v0.1.4.tar.gz
+cd FishWhatsApp-v0.1.4
 devel-su ./install.sh --local
 ```
 
@@ -75,9 +81,9 @@ Updating preserves your paired WhatsApp session, chat history, contacts, call lo
 3. Verify the checksum and run the local installer:
 
 ```bash
-sha256sum -c FishWhatsApp-v0.1.3.tar.gz.sha256
-tar -xzf FishWhatsApp-v0.1.3.tar.gz
-cd FishWhatsApp-v0.1.3
+sha256sum -c FishWhatsApp-v0.1.4.tar.gz.sha256
+tar -xzf FishWhatsApp-v0.1.4.tar.gz
+cd FishWhatsApp-v0.1.4
 devel-su ./install.sh --local
 ```
 

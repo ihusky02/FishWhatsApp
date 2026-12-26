@@ -1,5 +1,6 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
+import Nemo.Policy 1.0
 import io.thp.pyotherside 1.5
 import "i18n.js" as Helpers
 import "pages"
@@ -8,7 +9,7 @@ import "cover"
 ApplicationWindow {
     id: appWindow
 
-    property string appVersion: "0.1.3"
+    property string appVersion: "0.1.4"
     property string uiLang: Helpers.normalizeLang(Qt.locale().name)
     property string clientLocale: uiLang === "pl" ? "pl-PL" : "en-US"
     property string daemonUrl: "http://127.0.0.1:18745"
@@ -51,6 +52,7 @@ ApplicationWindow {
         remote_video_seq: 0,
         muted: false,
         audio_route: "earpiece",
+        call_volume: 42,
         is_group: false,
         hand_raised: false,
         participants: [],
@@ -96,6 +98,24 @@ ApplicationWindow {
     initialPage: Component { MainPage {} }
     cover: Component { CoverPage {} }
     allowedOrientations: defaultAllowedOrientations
+
+    // Acquire native Sailfish OS OHM "call" audio resource while a VoIP call is active
+    // (same policy class as native cellular calls: corks background media & routes to earpiece).
+    Permissions {
+        id: callAudioPermissions
+        enabled: appWindow.activeCall.active
+        applicationClass: "call"
+        autoRelease: false
+
+        Resource {
+            type: Resource.AudioPlayback
+            required: true
+        }
+        Resource {
+            type: Resource.AudioRecorder
+            required: true
+        }
+    }
 
     Python {
         id: py

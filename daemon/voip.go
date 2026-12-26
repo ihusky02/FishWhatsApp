@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,6 +47,7 @@ type CallSnapshot struct {
 	RemoteVideoSeq         uint64                `json:"remote_video_seq"`
 	Muted                  bool                  `json:"muted"`
 	AudioRoute             string                `json:"audio_route"` // earpiece, speaker, bluetooth
+	CallVolume             int                   `json:"call_volume"` // 15..100 (calibrated per route)
 	IsGroup                bool                  `json:"is_group"`
 	HandRaised             bool                  `json:"hand_raised"`
 	Participants           []CallParticipantInfo `json:"participants"`
@@ -86,6 +88,38 @@ type VoIPManager struct {
 	remoteJPGSeq  atomic.Uint64
 	mutedFlag     atomic.Bool
 	enabledFlag   atomic.Bool
+	earpieceVol   atomic.Int32
+	speakerVol    atomic.Int32
+}
+
+const (
+	defaultEarpieceVolPct = 42   // ~ -22.6 dB in PulseAudio cubic scale: natural handset loudness on smart-amp earpieces
+	defaultSpeakerVolPct  = 78   // ~ -6.5 dB for hands-free loudspeaker
+	minCallVolPct         = 15
+	maxCallVolPct         = 100
+	earpiecePCMGain       = 0.55 // -5.2 dB headroom on earpiece so loud remote speech never blasts or clips
+)
+
+func clampCallVolume(pct int) int {
+	if pct < minCallVolPct {
+		return minCallVolPct
+	}
+	if pct > maxCallVolPct {
+		return maxCallVolPct
+	}
+	return pct
+}
+
+func loadIntSetting(store *AppStore, key string, fallback int) int {
+	raw := strings.TrimSpace(store.GetSetting(key, ""))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	return clampCallVolume(v)
 }
 
 func NewVoIPManager(waMgr *WAManager, store *AppStore, hub *EventHub, notifier *Notifier, dataDir string, logWriter io.Writer) *VoIPManager {
@@ -111,10 +145,14 @@ func NewVoIPManager(waMgr *WAManager, store *AppStore, hub *EventHub, notifier *
 		snap: CallSnapshot{
 			Phase:        "idle",
 			AudioRoute:   "earpiece",
+			CallVolume:   defaultEarpieceVolPct,
 			Codec:        "MLow 16kHz (Pure Go)",
 			Participants: []CallParticipantInfo{},
 		},
 	}
+	vm.earpieceVol.Store(int32(loadIntSetting(store, "voip_earpiece_vol", defaultEarpieceVolPct)))
+	vm.speakerVol.Store(int32(loadIntSetting(store, "voip_speaker_vol", defaultSpeakerVolPct)))
+	vm.snap.CallVolume = int(vm.earpieceVol.Load())
 	vm.enabledFlag.Store(store.GetSetting("voip_enabled", "1") != "0")
 	if err := mc.HookError(); err != nil {
 		log.Printf("[voip] meowcaller hook warning: %v", err)
@@ -275,6 +313,7 @@ func (v *VoIPManager) handleIncomingCall(call *meowcaller.Call) {
 		Phase:        "ringing",
 		IsVideo:      call.IsVideo(),
 		AudioRoute:   route,
+		CallVolume:   v.volumeForRoute(route),
 		IsGroup:      isGroup,
 		StartedAt:    now,
 		Codec:        "MLow 16kHz (Pure Go)",
@@ -360,6 +399,7 @@ func (v *VoIPManager) StartCall(ctx context.Context, target string, video bool) 
 		Phase:        phaseToString(call.State()),
 		IsVideo:      video,
 		AudioRoute:   route,
+		CallVolume:   v.volumeForRoute(route),
 		IsGroup:      false,
 		StartedAt:    now,
 		Codec:        "MLow 16kHz (Pure Go)",
@@ -454,6 +494,7 @@ func (v *VoIPManager) StartGroupCall(ctx context.Context, groupJID string, targe
 		Phase:        phaseToString(call.State()),
 		IsVideo:      video,
 		AudioRoute:   "speaker",
+		CallVolume:   v.volumeForRoute("speaker"),
 		IsGroup:      true,
 		StartedAt:    now,
 		Codec:        "MLow 16kHz (Pure Go)",
@@ -751,6 +792,58 @@ func pulsePortForRoute(route string) string {
 	}
 }
 
+func (v *VoIPManager) volumeForRoute(route string) int {
+	if route == "speaker" {
+		return clampCallVolume(int(v.speakerVol.Load()))
+	}
+	return clampCallVolume(int(v.earpieceVol.Load()))
+}
+
+func (v *VoIPManager) currentCallVolume() int {
+	v.mu.RLock()
+	route := v.snap.AudioRoute
+	v.mu.RUnlock()
+	return v.volumeForRoute(route)
+}
+
+func (v *VoIPManager) pcmGainForCurrentRoute() float32 {
+	v.mu.RLock()
+	route := v.snap.AudioRoute
+	v.mu.RUnlock()
+	if route == "speaker" {
+		return 1.0
+	}
+	return earpiecePCMGain
+}
+
+func (v *VoIPManager) SetCallVolume(pct int) error {
+	vol := clampCallVolume(pct)
+	v.mu.Lock()
+	route := v.snap.AudioRoute
+	v.snap.CallVolume = vol
+	var pids []int
+	if v.spkCmd != nil && v.spkCmd.Process != nil {
+		pids = append(pids, v.spkCmd.Process.Pid)
+	}
+	if v.ringCmd != nil && v.ringCmd.Process != nil {
+		pids = append(pids, v.ringCmd.Process.Pid)
+	}
+	v.mu.Unlock()
+
+	if route == "speaker" {
+		v.speakerVol.Store(int32(vol))
+		_ = v.store.SetSetting("voip_speaker_vol", strconv.Itoa(vol))
+	} else {
+		v.earpieceVol.Store(int32(vol))
+		_ = v.store.SetSetting("voip_earpiece_vol", strconv.Itoa(vol))
+	}
+	for _, pid := range pids {
+		v.applyPIDVolume(pid, vol)
+	}
+	v.emit()
+	return nil
+}
+
 func (v *VoIPManager) SetAudioRoute(route string) error {
 	switch route {
 	case "speaker", "bluetooth":
@@ -758,9 +851,11 @@ func (v *VoIPManager) SetAudioRoute(route string) error {
 		route = "earpiece"
 	}
 	port := pulsePortForRoute(route)
+	vol := v.volumeForRoute(route)
 
 	v.mu.Lock()
 	v.snap.AudioRoute = route
+	v.snap.CallVolume = vol
 	hasCall := v.currentCall != nil
 	var pids []int
 	if v.spkCmd != nil && v.spkCmd.Process != nil {
@@ -772,10 +867,10 @@ func (v *VoIPManager) SetAudioRoute(route string) error {
 	v.mu.Unlock()
 
 	if hasCall {
-		v.setPulseCardProfile("communication")
+		v.enterVoiceCallAudioProfile(port)
 	}
 	for _, pid := range pids {
-		v.movePIDToPrimaryOutput(pid)
+		v.movePIDToPrimaryOutput(pid, vol)
 	}
 	v.setPulsePortForced(port)
 	v.emit()
@@ -903,6 +998,29 @@ func (v *VoIPManager) setPulsePortForced(port string) {
 	v.setPulsePort(port)
 }
 
+func (v *VoIPManager) setPulseSourcePort(port string) {
+	if _, err := exec.LookPath("pactl"); err != nil {
+		return
+	}
+	_ = pactlCommand("set-source-port", "source.primary_input", port).Run()
+}
+
+// enterVoiceCallAudioProfile activates the exact same droid_card.primary "voicecall" profile
+// used by native Sailfish OS cellular calls (xpolicy.conf: earpieceforcall -> voicecall),
+// forcing output strictly onto the handset Receiver port (or selected call port) and builtin mic.
+func (v *VoIPManager) enterVoiceCallAudioProfile(port string) {
+	v.setPulseCardProfile("voicecall")
+	if port == "" {
+		port = v.currentPulsePort()
+	}
+	v.setPulsePortForced(port)
+	if port == "output-bluetooth_sco" {
+		v.setPulseSourcePort("input-bluetooth_sco_headset")
+	} else {
+		v.setPulseSourcePort("input-builtin_mic")
+	}
+}
+
 func (v *VoIPManager) restoreDefaultAudioProfile() {
 	v.setPulseCardProfile("default")
 	v.setPulsePort("output-speaker")
@@ -953,11 +1071,31 @@ func parsePrimaryOutputSinkID(output string) string {
 	return ""
 }
 
-// movePIDToPrimaryOutput moves the PulseAudio sink-input owned by pid onto sink.primary_output.
-// On Sailfish OS, module-policy-enforcement matches `exe = pacat -> group = player` and moves
-// pacat streams to sink.deep_buffer unless explicitly pinned back to sink.primary_output.
+func (v *VoIPManager) applyPIDVolume(pid int, volPct int) {
+	if pid <= 0 {
+		return
+	}
+	if _, err := exec.LookPath("pactl"); err != nil {
+		return
+	}
+	out, err := pactlCommand("list", "sink-inputs").Output()
+	if err != nil {
+		return
+	}
+	idx, _, ok := parseSinkInputForPID(string(out), pid)
+	if !ok || idx == "" {
+		return
+	}
+	volArg := fmt.Sprintf("%d%%", clampCallVolume(volPct))
+	if vOut, verr := pactlCommand("set-sink-input-volume", idx, volArg).CombinedOutput(); verr != nil {
+		log.Printf("[voip] pactl set-sink-input-volume #%s %s failed: %v (%s)", idx, volArg, verr, strings.TrimSpace(string(vOut)))
+	}
+}
+
+// movePIDToPrimaryOutput moves the PulseAudio sink-input owned by pid onto sink.primary_output
+// and applies the calibrated call volume for the active route.
 // Returns (found, moved).
-func (v *VoIPManager) movePIDToPrimaryOutput(pid int) (bool, bool) {
+func (v *VoIPManager) movePIDToPrimaryOutput(pid int, volPct int) (bool, bool) {
 	if pid <= 0 {
 		return false, false
 	}
@@ -972,6 +1110,9 @@ func (v *VoIPManager) movePIDToPrimaryOutput(pid int) (bool, bool) {
 	if !ok || idx == "" {
 		return false, false
 	}
+	volArg := fmt.Sprintf("%d%%", clampCallVolume(volPct))
+	_ = pactlCommand("set-sink-input-volume", idx, volArg).Run()
+
 	primaryID := ""
 	if sinksOut, serr := pactlCommand("list", "short", "sinks").Output(); serr == nil {
 		primaryID = parsePrimaryOutputSinkID(string(sinksOut))
@@ -981,16 +1122,15 @@ func (v *VoIPManager) movePIDToPrimaryOutput(pid int) (bool, bool) {
 			log.Printf("[voip] pactl move-sink-input %s -> sink.primary_output failed: %v (%s)", idx, merr, strings.TrimSpace(string(mOut)))
 			return true, false
 		}
-		log.Printf("[voip] pinned sink-input #%s (pid=%d) to sink.primary_output (was sink=%s)", idx, pid, curSink)
+		log.Printf("[voip] pinned sink-input #%s (pid=%d, vol=%s) to sink.primary_output (was sink=%s)", idx, pid, volArg, curSink)
 		return true, true
 	}
 	return true, false
 }
 
 // pinStreamToPrimaryOutput waits briefly for a newly spawned pacat stream to appear in
-// PulseAudio, moves it onto sink.primary_output, and forces the Qualcomm/droid-hal port switch
-// (in communication profile) so earpiece mode uses the hardware Receiver amplifier instead of
-// staying stuck in stereo Music speaker mode.
+// PulseAudio, moves it onto sink.primary_output, sets the calibrated call volume, and forces
+// the hardware voicecall + Receiver port switch so earpiece mode never blasts like a speaker.
 func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, overridePort string, onPinned func()) {
 	if pid <= 0 {
 		if onPinned != nil {
@@ -1003,6 +1143,15 @@ func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, ove
 			return overridePort
 		}
 		return v.currentPulsePort()
+	}
+	volToApply := func() int {
+		if overridePort == "output-speaker" {
+			return v.volumeForRoute("speaker")
+		}
+		if overridePort == "output-earpiece" {
+			return v.volumeForRoute("earpiece")
+		}
+		return v.currentCallVolume()
 	}
 
 	delays := []time.Duration{
@@ -1026,7 +1175,7 @@ func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, ove
 			return
 		case <-time.After(d):
 		}
-		if found, _ := v.movePIDToPrimaryOutput(pid); found {
+		if found, _ := v.movePIDToPrimaryOutput(pid, volToApply()); found {
 			v.setPulsePortForced(portToApply())
 			pinned = true
 			break
@@ -1046,7 +1195,7 @@ func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, ove
 			return
 		case <-time.After(wait):
 		}
-		if found, moved := v.movePIDToPrimaryOutput(pid); found && moved {
+		if found, moved := v.movePIDToPrimaryOutput(pid, volToApply()); found && moved {
 			v.setPulsePortForced(portToApply())
 		}
 	}
@@ -1090,8 +1239,13 @@ func appendSilenceSamples(dst []float32, sampleRate int, durMs int) []float32 {
 }
 
 func pcmFloat32ToBytes(pcm []float32) []byte {
+	return pcmFloat32ScaledToBytes(pcm, 1.0)
+}
+
+func pcmFloat32ScaledToBytes(pcm []float32, gain float32) []byte {
 	buf := make([]byte, len(pcm)*4)
 	for i, sample := range pcm {
+		sample *= gain
 		if sample > 1.0 {
 			sample = 1.0
 		} else if sample < -1.0 {
@@ -1130,13 +1284,20 @@ func buildEndTonePCM(sampleRate int, wasAnswered bool) []float32 {
 	return pcm
 }
 
+func lookPlaybackPath() (string, error) {
+	if p, err := exec.LookPath("fishwhatsapp-audio"); err == nil {
+		return p, nil
+	}
+	return exec.LookPath("pacat")
+}
+
 func (v *VoIPManager) startRingback(call *meowcaller.Call, route string) {
-	pacatPath, err := exec.LookPath("pacat")
+	pacatPath, err := lookPlaybackPath()
 	if err != nil {
 		return
 	}
 
-	v.setPulseCardProfile("communication")
+	v.enterVoiceCallAudioProfile(pulsePortForRoute(route))
 
 	v.mu.Lock()
 	if v.currentCall != call || v.audioStarted {
@@ -1261,7 +1422,7 @@ func (v *VoIPManager) stopEndToneLocked() {
 }
 
 func (v *VoIPManager) playEndTone(route string, reason string, wasAnswered bool) {
-	pacatPath, err := exec.LookPath("pacat")
+	pacatPath, err := lookPlaybackPath()
 	if err != nil {
 		v.setPulsePort("output-speaker")
 		return
@@ -1288,7 +1449,7 @@ func (v *VoIPManager) playEndTone(route string, reason string, wasAnswered bool)
 		}
 	}()
 
-	v.setPulseCardProfile("communication")
+	v.enterVoiceCallAudioProfile(pulsePortForRoute(route))
 	cmd := exec.CommandContext(ctx, pacatPath,
 		"--playback",
 		"--format=float32le",
@@ -1429,10 +1590,10 @@ func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
 	v.audioStarted = true
 	v.mu.Unlock()
 
-	v.setPulseCardProfile("communication")
+	v.enterVoiceCallAudioProfile(pulsePortForRoute(route))
 
-	// 1) Speaker output via pacat (float32le, 16000 Hz, mono, low latency)
-	if pacatPath, err := exec.LookPath("pacat"); err == nil {
+	// 1) Speaker output via fishwhatsapp-audio (symlink to pacat classified into policy.group=call)
+	if pacatPath, err := lookPlaybackPath(); err == nil {
 		spkCmd := exec.Command(pacatPath,
 			"--playback",
 			"--format=float32le",
@@ -1458,7 +1619,7 @@ func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
 					if len(pcm) == 0 {
 						return
 					}
-					buf := pcmFloat32ToBytes(pcm)
+					buf := pcmFloat32ScaledToBytes(pcm, v.pcmGainForCurrentRoute())
 					v.mu.RLock()
 					w := v.spkStdin
 					v.mu.RUnlock()

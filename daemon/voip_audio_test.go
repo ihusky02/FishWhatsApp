@@ -101,3 +101,21 @@ func TestBuildEndTonePCM(t *testing.T) {
 		t.Fatalf("expected 12 bytes, got %d", len(bytes))
 	}
 }
+
+func TestClampCallVolumeAndScaledPCM(t *testing.T) {
+	if got := clampCallVolume(0); got != minCallVolPct {
+		t.Fatalf("clampCallVolume(0) = %d, want %d", got, minCallVolPct)
+	}
+	if got := clampCallVolume(150); got != maxCallVolPct {
+		t.Fatalf("clampCallVolume(150) = %d, want %d", got, maxCallVolPct)
+	}
+	if got := clampCallVolume(42); got != 42 {
+		t.Fatalf("clampCallVolume(42) = %d, want 42", got)
+	}
+	raw := pcmFloat32ScaledToBytes([]float32{1.0}, earpiecePCMGain)
+	bits := uint32(raw[0]) | uint32(raw[1])<<8 | uint32(raw[2])<<16 | uint32(raw[3])<<24
+	gotSample := math.Float32frombits(bits)
+	if math.Abs(float64(gotSample-earpiecePCMGain)) > 1e-5 {
+		t.Fatalf("scaled sample = %f, want %f", gotSample, earpiecePCMGain)
+	}
+}
