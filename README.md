@@ -104,3 +104,19 @@ If FishWhatsApp was open on the phone during the update, close and reopen the ap
 systemctl --user status harbour-fishwhatsappd
 curl -s http://127.0.0.1:18745/api/health
 ```
+
+## Complete Uninstall (`uninstall.sh`)
+
+Every installation ships with a built-in clean uninstaller ([`uninstall.sh`](uninstall.sh)) installed to `/usr/share/harbour-fishwhatsapp/uninstall.sh`. By default it stops and disables `harbour-fishwhatsappd.service` and removes **everything** — `/usr/share/harbour-fishwhatsapp`, `/usr/bin/harbour-fishwhatsappd`, `/usr/bin/fishwhatsapp-audio`, PulseAudio call policy (`/etc/pulse/xpolicy.conf.d/60-fishwhatsapp.conf`), systemd user unit, desktop entry, icons, and all per-user WhatsApp session data (`whatsmeow.db`), local chat history (`app.db`), media, avatars, config, and cache (`~/.local/share/harbour-fishwhatsapp`, `~/.local/share/org.fishwhatsapp`, `~/.config/*`, `~/.cache/*`).
+
+```bash
+# Complete clean uninstall directly on Sailfish OS (removes app, daemon & all local session/chat data):
+devel-su sh /usr/share/harbour-fishwhatsapp/uninstall.sh
+
+# Or from the cloned repository (local or remote over SSH):
+devel-su sh uninstall.sh
+sh uninstall.sh defaultuser@192.168.2.15
+
+# Remove only system files & daemon while keeping your paired WhatsApp session and chat history:
+devel-su sh /usr/share/harbour-fishwhatsapp/uninstall.sh --keep-data
+```

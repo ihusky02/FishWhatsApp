@@ -56,6 +56,9 @@ mkdir -p \
 cp -a "${APP_DIR}/qml/"* "/usr/share/${APP_NAME}/qml/"
 cp -a "${APP_DIR}/python/"* "/usr/share/${APP_NAME}/python/"
 cp -a "${APP_DIR}/VERSION" "/usr/share/${APP_NAME}/VERSION"
+if [ -f "${APP_DIR}/uninstall.sh" ]; then
+    cp -a "${APP_DIR}/uninstall.sh" "/usr/share/${APP_NAME}/uninstall.sh"
+fi
 cp -a "${APP_DIR}/${APP_NAME}.desktop" "/usr/share/applications/${APP_NAME}.desktop"
 cp -a "${APP_DIR}/${DAEMON_NAME}.service" "/usr/lib/systemd/user/${DAEMON_NAME}.service"
 
@@ -82,8 +85,12 @@ done
 
 find "/usr/share/${APP_NAME}" -type d -exec chmod 0755 {} +
 find "/usr/share/${APP_NAME}" -type f -exec chmod 0644 {} +
+[ -f "/usr/share/${APP_NAME}/uninstall.sh" ] && chmod 0755 "/usr/share/${APP_NAME}/uninstall.sh"
+chown -R root:root "/usr/share/${APP_NAME}"
 chmod 0644 "/usr/share/applications/${APP_NAME}.desktop"
+chown root:root "/usr/share/applications/${APP_NAME}.desktop"
 chmod 0644 "/usr/lib/systemd/user/${DAEMON_NAME}.service"
+chown root:root "/usr/lib/systemd/user/${DAEMON_NAME}.service"
 
 echo "Enabling and starting ${DAEMON_NAME}.service for ${DEF_USER}..."
 su - "${DEF_USER}" -c "XDG_RUNTIME_DIR=/run/user/${UID_NUM} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${UID_NUM}/dbus/user_bus_socket systemctl --user daemon-reload" || true
