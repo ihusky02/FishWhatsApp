@@ -1,6 +1,6 @@
 [Unit]
 Description=FishWhatsApp Background Daemon (WhatsApp Multi-Device + VoIP)
-After=network-online.target pulseaudio.service
+After=network-online.target pulseaudio.service lipstick.service
 Wants=network-online.target
 
 [Service]

@@ -99,12 +99,16 @@ ApplicationWindow {
     cover: Component { CoverPage {} }
     allowedOrientations: defaultAllowedOrientations
 
-    // Acquire native Sailfish OS OHM "call" audio resource while a VoIP call is active
-    // (same policy class as native cellular calls: corks background media & routes to earpiece).
+    // Acquire Sailfish OS OHM "player" audio focus while a VoIP call is active so background
+    // music pauses cleanly. IMPORTANT: do NOT use applicationClass: "call" with AudioPlayback /
+    // AudioRecorder — Sailfish OHM reserves "call" for cellular modem calls and forces
+    // source.primary_input onto port "input-voice_call" (modem call-recording tap = 100% silence
+    // during VoIP). Earpiece Receiver + builtin mic routing is handled directly in voip.go via
+    // PulseAudio voicecall profile + 60-fishwhatsapp.conf (policy.group=call).
     Permissions {
         id: callAudioPermissions
         enabled: appWindow.activeCall.active
-        applicationClass: "call"
+        applicationClass: "player"
         autoRelease: false
 
         Resource {

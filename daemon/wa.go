@@ -945,7 +945,11 @@ func (m *WAManager) handleIncomingMessage(evt *events.Message) {
 			if strings.HasSuffix(chatJID, "@g.us") && chat != nil && chat.Name != "" {
 				title = fmt.Sprintf("%s @ %s", msg.SenderName, chat.Name)
 			}
-			m.notifier.NotifyMessage(chatJID, title, messagePreview(*msg))
+			unread := 1
+			if chat != nil && chat.UnreadCount > 0 {
+				unread = chat.UnreadCount
+			}
+			m.notifier.NotifyMessageWithCount(chatJID, title, messagePreview(*msg), unread)
 		}
 	}
 }
@@ -1927,6 +1931,9 @@ func (m *WAManager) SendStatus(ctx context.Context, text, filePath, bgColor stri
 func (m *WAManager) MarkChatRead(ctx context.Context, chatJID string) error {
 	ids, _ := m.store.UnreadIncomingMessageIDs(chatJID)
 	m.store.MarkIncomingReadLocally(chatJID)
+	if m.notifier != nil {
+		m.notifier.ClearChat(chatJID)
+	}
 	m.hub.Publish("chat_updated", map[string]any{"jid": chatJID})
 	m.emitState()
 

@@ -23,7 +23,7 @@ Page {
 
     Permissions {
         enabled: callPage.status === PageStatus.Active && appWindow.activeCall.active
-        applicationClass: "call"
+        applicationClass: "player"
         autoRelease: true
         Resource {
             id: volumeKeysResource

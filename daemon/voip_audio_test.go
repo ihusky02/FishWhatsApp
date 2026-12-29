@@ -119,3 +119,45 @@ func TestClampCallVolumeAndScaledPCM(t *testing.T) {
 		t.Fatalf("scaled sample = %f, want %f", gotSample, earpiecePCMGain)
 	}
 }
+
+func TestPulseSourcePortForOutputPort(t *testing.T) {
+	if got := pulseSourcePortForOutputPort("output-earpiece"); got != "input-builtin_mic" {
+		t.Fatalf("earpiece source port = %q, want input-builtin_mic", got)
+	}
+	if got := pulseSourcePortForOutputPort("output-speaker"); got != "input-builtin_mic" {
+		t.Fatalf("speaker source port = %q, want input-builtin_mic", got)
+	}
+	if got := pulseSourcePortForOutputPort("output-bluetooth_sco"); got != "input-bluetooth_sco_headset" {
+		t.Fatalf("bt source port = %q, want input-bluetooth_sco_headset", got)
+	}
+}
+
+func TestParseSourceOutputForPIDAndPrimaryInput(t *testing.T) {
+	soSample := `Source Output #12
+	Driver: protocol-native.c
+	Owner Module: 15
+	Client: 109
+	Source: 4
+	Corked: no
+	Mute: no
+	Properties:
+		media.name = "FishWhatsApp Mic"
+		application.process.id = "49053"
+		policy.group = "call"
+`
+	idx, src, ok := parseSourceOutputForPID(soSample, 49053)
+	if !ok || idx != "12" || src != "4" {
+		t.Fatalf("got idx=%q src=%q ok=%v, want 12, 4, true", idx, src, ok)
+	}
+	if _, _, ok := parseSourceOutputForPID(soSample, 99999); ok {
+		t.Fatalf("unexpected match for nonexistent pid")
+	}
+
+	sourcesSample := `0	sink.primary_output.monitor	module-droid-card.c	s24le 2ch 48000Hz	SUSPENDED
+2	source.primary_input	module-droid-card.c	s16le 1ch 16000Hz	RUNNING
+4	source.null	module-null-source.c	s16le 2ch 48000Hz	SUSPENDED
+`
+	if got := parsePrimaryInputSourceID(sourcesSample); got != "2" {
+		t.Fatalf("primary input source ID = %q, want \"2\"", got)
+	}
+}

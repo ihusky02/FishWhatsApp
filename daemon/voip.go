@@ -1002,23 +1002,50 @@ func (v *VoIPManager) setPulseSourcePort(port string) {
 	if _, err := exec.LookPath("pactl"); err != nil {
 		return
 	}
-	_ = pactlCommand("set-source-port", "source.primary_input", port).Run()
+	if out, err := pactlCommand("set-source-port", "source.primary_input", port).CombinedOutput(); err != nil {
+		log.Printf("[voip] pactl set-source-port %s failed: %v (%s)", port, err, strings.TrimSpace(string(out)))
+	}
+	_ = pactlCommand("set-source-mute", "source.primary_input", "0").Run()
+	_ = pactlCommand("set-source-volume", "source.primary_input", "100%").Run()
 }
 
-// enterVoiceCallAudioProfile activates the exact same droid_card.primary "voicecall" profile
-// used by native Sailfish OS cellular calls (xpolicy.conf: earpieceforcall -> voicecall),
-// forcing output strictly onto the handset Receiver port (or selected call port) and builtin mic.
+// setPulseSourcePortForced bounces source.primary_input through input-parking before selecting
+// the active microphone port. This clears any stale cellular modem tap (input-voice_call) left
+// over from a previous GSM call and guarantees droid-hal opens the real hardware microphone.
+func (v *VoIPManager) setPulseSourcePortForced(port string) {
+	if _, err := exec.LookPath("pactl"); err != nil {
+		return
+	}
+	if port != "input-parking" {
+		_ = pactlCommand("set-source-port", "source.primary_input", "input-parking").Run()
+	}
+	v.setPulseSourcePort(port)
+}
+
+func pulseSourcePortForOutputPort(outPort string) string {
+	if outPort == "output-bluetooth_sco" {
+		return "input-bluetooth_sco_headset"
+	}
+	return "input-builtin_mic"
+}
+
+// enterVoiceCallAudioProfile prepares droid_card.primary for VoIP audio on Sailfish OS.
+// IMPORTANT (verified on Fairphone 5 / Qualcomm QCM6490 droid-hal):
+//   - Card profile "voicecall" (AUDIO_MODE_IN_CALL) is reserved for cellular modem calls: without
+//     an active GSM/VoLTE modem session, source.primary_input yields 100% zero PCM (peak=0.0000)
+//     at ~7.2 kB/s instead of live 16 kHz mic audio.
+//   - Card profile "communication" (AUDIO_MODE_IN_COMMUNICATION) gates/mutes input-builtin_mic
+//     on Fairphone 5 (especially in speaker mode where capture drops to 0/6400 non-zero samples).
+//   - Card profile "default" paired with output-parking -> output-earpiece bounce still loads the
+//     hardware Awinic "Receiver" profile on the top speaker (disabling the bottom loudspeaker)
+//     while delivering continuous, full-rate 16 kHz microphone audio in both earpiece and speaker modes.
 func (v *VoIPManager) enterVoiceCallAudioProfile(port string) {
-	v.setPulseCardProfile("voicecall")
+	v.setPulseCardProfile("default")
 	if port == "" {
 		port = v.currentPulsePort()
 	}
 	v.setPulsePortForced(port)
-	if port == "output-bluetooth_sco" {
-		v.setPulseSourcePort("input-bluetooth_sco_headset")
-	} else {
-		v.setPulseSourcePort("input-builtin_mic")
-	}
+	v.setPulseSourcePortForced(pulseSourcePortForOutputPort(port))
 }
 
 func (v *VoIPManager) restoreDefaultAudioProfile() {
@@ -1069,6 +1096,103 @@ func parsePrimaryOutputSinkID(output string) string {
 		}
 	}
 	return ""
+}
+
+// parseSourceOutputForPID parses `LC_ALL=C pactl list source-outputs` output and returns the
+// source-output index and its current source index for a given pacat/parec process PID.
+func parseSourceOutputForPID(output string, pid int) (sourceOutputID string, sourceID string, found bool) {
+	wantPID := fmt.Sprintf(`application.process.id = "%d"`, pid)
+	var curID, curSource string
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "Source Output #") {
+			curID = strings.TrimPrefix(line, "Source Output #")
+			curSource = ""
+			continue
+		}
+		if curID == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "Source: ") {
+			curSource = strings.TrimSpace(strings.TrimPrefix(line, "Source: "))
+			continue
+		}
+		if line == wantPID {
+			return curID, curSource, true
+		}
+	}
+	return "", "", false
+}
+
+// parsePrimaryInputSourceID parses `LC_ALL=C pactl list short sources` and returns the numeric
+// index of `source.primary_input` if present.
+func parsePrimaryInputSourceID(output string) string {
+	for _, rawLine := range strings.Split(output, "\n") {
+		fields := strings.Fields(rawLine)
+		if len(fields) >= 2 && fields[1] == "source.primary_input" {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+func (v *VoIPManager) movePIDToPrimaryInput(pid int) (bool, bool) {
+	if pid <= 0 {
+		return false, false
+	}
+	if _, err := exec.LookPath("pactl"); err != nil {
+		return false, false
+	}
+	out, err := pactlCommand("list", "source-outputs").Output()
+	if err != nil {
+		return false, false
+	}
+	idx, curSource, ok := parseSourceOutputForPID(string(out), pid)
+	if !ok || idx == "" {
+		return false, false
+	}
+	_ = pactlCommand("set-source-output-mute", idx, "0").Run()
+	_ = pactlCommand("set-source-output-volume", idx, "100%").Run()
+
+	primaryID := ""
+	if srcOut, serr := pactlCommand("list", "short", "sources").Output(); serr == nil {
+		primaryID = parsePrimaryInputSourceID(string(srcOut))
+	}
+	if primaryID != "" && curSource != primaryID {
+		if mOut, merr := pactlCommand("move-source-output", idx, "source.primary_input").CombinedOutput(); merr != nil {
+			log.Printf("[voip] pactl move-source-output %s -> source.primary_input failed: %v (%s)", idx, merr, strings.TrimSpace(string(mOut)))
+			return true, false
+		}
+		log.Printf("[voip] pinned source-output #%s (pid=%d) to source.primary_input (was source=%s)", idx, pid, curSource)
+		return true, true
+	}
+	return true, false
+}
+
+func (v *VoIPManager) pinStreamToPrimaryInput(ctx context.Context, pid int) {
+	if pid <= 0 {
+		return
+	}
+	delays := []time.Duration{
+		25 * time.Millisecond,
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		200 * time.Millisecond,
+		400 * time.Millisecond,
+	}
+	for _, d := range delays {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(d):
+		}
+		if found, moved := v.movePIDToPrimaryInput(pid); found {
+			if moved {
+				v.setPulseSourcePort(pulseSourcePortForOutputPort(v.currentPulsePort()))
+			}
+			return
+		}
+	}
 }
 
 func (v *VoIPManager) applyPIDVolume(pid int, volPct int) {
@@ -1175,8 +1299,10 @@ func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, ove
 			return
 		case <-time.After(d):
 		}
-		if found, _ := v.movePIDToPrimaryOutput(pid, volToApply()); found {
-			v.setPulsePortForced(portToApply())
+		if found, moved := v.movePIDToPrimaryOutput(pid, volToApply()); found {
+			if moved || overridePort != "" {
+				v.setPulsePortForced(portToApply())
+			}
 			pinned = true
 			break
 		}
@@ -1492,27 +1618,44 @@ func (v *VoIPManager) playEndTone(route string, reason string, wasAnswered bool)
 // bufferedMicSource continuously drains parec in a background goroutine into a tiny
 // ring channel so meowcaller's 60ms RTP send loop never blocks or accumulates pipe lag.
 type bufferedMicSource struct {
-	rc     io.ReadCloser
-	muted  *atomic.Bool
-	frames chan []float32
-	done   chan struct{}
-	once   sync.Once
+	rc          io.ReadCloser
+	muted       *atomic.Bool
+	onZeroAudio func()
+	frames      chan []float32
+	done        chan struct{}
+	once        sync.Once
 }
 
-func newBufferedMicSource(rc io.ReadCloser, muted *atomic.Bool) *bufferedMicSource {
+func newBufferedMicSource(rc io.ReadCloser, muted *atomic.Bool, onZeroAudio func()) *bufferedMicSource {
 	b := &bufferedMicSource{
-		rc:     rc,
-		muted:  muted,
-		frames: make(chan []float32, 3),
-		done:   make(chan struct{}),
+		rc:          rc,
+		muted:       muted,
+		onZeroAudio: onZeroAudio,
+		frames:      make(chan []float32, 3),
+		done:        make(chan struct{}),
 	}
 	go b.pump()
 	return b
 }
 
+func lookCapturePath() (string, []string, error) {
+	// Prefer fishwhatsapp-audio (hardlink to pacat matched by 60-fishwhatsapp.conf -> policy.group=call)
+	// with --record so the capture stream is never classified into policy.group=player (exe=pacat).
+	if p, err := exec.LookPath("fishwhatsapp-audio"); err == nil {
+		return p, []string{"--record"}, nil
+	}
+	p, err := exec.LookPath("parec")
+	return p, nil, err
+}
+
 func (b *bufferedMicSource) pump() {
 	defer close(b.done)
 	raw := make([]byte, meowcaller.FrameSamples*2)
+	var framesRead int
+	var diagPeak float64
+	var diagSumSq float64
+	var diagSamples int
+	diagStage := 0
 	for {
 		n, err := io.ReadFull(b.rc, raw)
 		if n > 0 {
@@ -1522,8 +1665,43 @@ func (b *bufferedMicSource) pump() {
 			frame := make([]float32, meowcaller.FrameSamples)
 			if !b.muted.Load() {
 				for i := range frame {
-					frame[i] = float32(int16(binary.LittleEndian.Uint16(raw[2*i:]))) / 32768.0
+					s := float32(int16(binary.LittleEndian.Uint16(raw[2*i:]))) / 32768.0
+					frame[i] = s
+					if diagStage < 2 {
+						fs := math.Abs(float64(s))
+						if fs > diagPeak {
+							diagPeak = fs
+						}
+						diagSumSq += fs * fs
+						diagSamples++
+					}
 				}
+			}
+			framesRead++
+			if diagStage == 0 && framesRead >= 16 {
+				rms := 0.0
+				if diagSamples > 0 {
+					rms = math.Sqrt(diagSumSq / float64(diagSamples))
+				}
+				mutedNow := b.muted.Load()
+				log.Printf("[voip] mic live check (~1s): frames=%d peak=%.4f rms=%.4f muted=%v", framesRead, diagPeak, rms, mutedNow)
+				if diagPeak == 0 && !mutedNow && b.onZeroAudio != nil {
+					log.Printf("[voip] mic live check detected silent input; attempting PulseAudio source recovery")
+					go b.onZeroAudio()
+					diagPeak = 0
+					diagSumSq = 0
+					diagSamples = 0
+					diagStage = 1
+				} else {
+					diagStage = 2
+				}
+			} else if diagStage == 1 && framesRead >= 40 {
+				rms := 0.0
+				if diagSamples > 0 {
+					rms = math.Sqrt(diagSumSq / float64(diagSamples))
+				}
+				log.Printf("[voip] mic live check (post-recovery): frames=%d peak=%.4f rms=%.4f muted=%v", framesRead, diagPeak, rms, b.muted.Load())
+				diagStage = 2
 			}
 			select {
 			case b.frames <- frame:
@@ -1636,9 +1814,9 @@ func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
 		log.Printf("[voip] pacat not found in PATH: %v", err)
 	}
 
-	// 2) Microphone input via parec (s16le, 16000 Hz, mono, low latency -> non-blocking bufferedMicSource)
-	if parecPath, err := exec.LookPath("parec"); err == nil {
-		micCmd := exec.Command(parecPath,
+	// 2) Microphone input via fishwhatsapp-audio --record (policy.group=call; falls back to parec)
+	if capPath, capPrefixArgs, err := lookCapturePath(); err == nil {
+		capArgs := append(append([]string(nil), capPrefixArgs...),
 			"--format=s16le",
 			"--rate=16000",
 			"--channels=1",
@@ -1647,22 +1825,29 @@ func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
 			"--property=media.role=phone",
 			"-d", "source.primary_input",
 		)
+		micCmd := exec.Command(capPath, capArgs...)
 		micStderr, _ := micCmd.StderrPipe()
 		if stdout, err := micCmd.StdoutPipe(); err == nil {
 			if err := micCmd.Start(); err == nil {
-				go logCmdStderr("parec", micStderr)
+				go logCmdStderr("mic", micStderr)
 				v.mu.Lock()
 				v.micCmd = micCmd
 				v.mu.Unlock()
-				src := newBufferedMicSource(stdout, &v.mutedFlag)
+				micPID := micCmd.Process.Pid
+				src := newBufferedMicSource(stdout, &v.mutedFlag, func() {
+					v.setPulseCardProfile("default")
+					v.setPulseSourcePortForced(pulseSourcePortForOutputPort(v.currentPulsePort()))
+					v.movePIDToPrimaryInput(micPID)
+				})
 				call.Play(src)
-				log.Printf("[voip] PulseAudio mic bridge started (16kHz s16le non-blocking)")
+				go v.pinStreamToPrimaryInput(audioCtx, micPID)
+				log.Printf("[voip] PulseAudio mic bridge started (%s, 16kHz s16le non-blocking, pid=%d)", filepath.Base(capPath), micPID)
 			} else {
-				log.Printf("[voip] start parec failed: %v", err)
+				log.Printf("[voip] start mic capture (%s) failed: %v", capPath, err)
 			}
 		}
 	} else {
-		log.Printf("[voip] parec not found in PATH: %v", err)
+		log.Printf("[voip] fishwhatsapp-audio/parec not found in PATH: %v", err)
 	}
 }
 

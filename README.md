@@ -10,6 +10,14 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ## What's New
 
+### `v0.1.5` — Reliable Sailfish OS Events View Notifications, Audible NGFD IM Alerts, VoIP Mic Fix & RPM Packaging
+
+- **Fixed silent IM notifications (`x-nemo-feedback = "chat_exists,chat"`):** On Sailfish OS NGFD (`/usr/share/ngfd/events.d/chat.ini`), overriding `x-nemo.messaging.im` with `"chat"` alone only triggered silent haptic vibration without sound. Switching to `"chat_exists,chat"` restores the native Sailfish OS IM alert tone (`im.alert.tone`), LED pulse (`PatternCommunicationIM`), and haptic vibration on every incoming message.
+- **Fixed missing/disappearing notifications in the Sailfish OS Events View (pull-out side panel):** Changed `expire_timeout` from `5000` ms to `-1` (persistent) and added full Sailfish OS Lipstick hints (`x-nemo-display-on`, `x-nemo-priority=120`, `x-nemo-timestamp`, `x-nemo-item-count`, `x-nemo-user-removable`). Incoming messages now group cleanly per chat, always wake the banner & sound on new messages, and automatically clear from Events View when you open/read the chat (`MarkChatRead` → `ClearChat`).
+- **Automatic D-Bus reconnect & Lipstick startup ordering:** Added `Connected()` checks and automatic D-Bus session/system reconnect with retry in `daemon/notify.go` (covered by `daemon/notify_test.go`), plus `After=lipstick.service` in `harbour-fishwhatsappd.service`.
+- **VoIP Microphone Routing Fix:** Updated QML `Nemo.Policy` audio focus class to `"player"` (preventing Sailfish OHM from forcing `source.primary_input` onto silent cellular modem `input-voice_call`) alongside improved VoIP audio routing in `daemon/voip.go`.
+- **Official Sailfish OS `aarch64` RPM Packaging & GitHub Releases:** Added `rpm/harbour-fishwhatsapp.spec` and automated `.github/workflows/build-rpm.yml` building and attaching `.rpm` + `.sha256` packages to GitHub Releases.
+
 ### `v0.1.4` — Native Sailfish OS Phone Call Audio Profile (`voicecall` / `policy.group = call`) & Calibrated Earpiece Volume
 
 - **Exact Sailfish OS cellular voice-call audio routing (`voicecall` profile + `policy.group = call`):** Switches `droid_card.primary` to the exact `voicecall` profile used by native Sailfish OS phone calls (`earpieceforcall`), forces `sink.primary_output` strictly onto `output-earpiece` (hardware `Receiver` amplifier only, bottom loudspeaker powered off) and `source.primary_input` onto `input-builtin_mic`, and installs a dedicated PulseAudio policy rule (`/etc/pulse/xpolicy.conf.d/60-fishwhatsapp.conf` + hardlinked `/usr/bin/fishwhatsapp-audio`) so FishWhatsApp call streams enter Sailfish OS's native `policy.group = call` on `sink.primary_output` from millisecond zero instead of being hijacked into the `player` / `sink.deep_buffer` media group.
