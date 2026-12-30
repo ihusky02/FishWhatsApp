@@ -1,5 +1,7 @@
 package main
 
+// voip.go - Pure-Go WhatsApp VoIP call manager bridging meowcaller MLow/H.264 streams with Sailfish OS PulseAudio and GStreamer.
+
 import (
 	"bytes"
 	"context"
@@ -24,6 +26,8 @@ import (
 	"github.com/rs/zerolog"
 )
 
+// === Call Snapshot Models, Constants & Manager Initialization ===
+// Defines call state snapshots, route-calibrated volume defaults, and initializes the meowcaller engine.
 type CallParticipantInfo struct {
 	JID        string `json:"jid"`
 	Name       string `json:"name"`
@@ -165,6 +169,8 @@ func NewVoIPManager(waMgr *WAManager, store *AppStore, hub *EventHub, notifier *
 	return vm
 }
 
+// === Target Normalization, Settings & Lifecycle Controls ===
+// Validates dial targets, toggles VoIP availability, shuts down media pipelines, and emits live snapshots.
 func normalizeCallTarget(target string) (string, error) {
 	t := strings.TrimSpace(target)
 	if t == "" {
@@ -262,6 +268,8 @@ func (v *VoIPManager) resolvePeerInfo(jid string) (string, string) {
 	return v.store.ResolveDisplayName(jid), ""
 }
 
+// === Incoming & Outgoing Call Setup ===
+// Handles incoming WhatsApp call offers and initiates 1:1 or group audio/video calls with ringback cues.
 func (v *VoIPManager) handleIncomingCall(call *meowcaller.Call) {
 	peerJID := call.Peer().ToNonAD().String()
 	peerName, peerPhone := v.resolvePeerInfo(peerJID)
@@ -523,6 +531,8 @@ func (v *VoIPManager) StartGroupCall(ctx context.Context, groupJID string, targe
 	return v.Snapshot(), nil
 }
 
+// === Call Event Callbacks & Teardown ===
+// Attaches meowcaller phase, media-ready, video, group, reaction, and end callbacks and logs completed calls.
 func (v *VoIPManager) reconcilePostAttach(call *meowcaller.Call) {
 	st := call.State()
 	if st == meowcaller.CallPhaseEnded {
@@ -715,6 +725,8 @@ func (v *VoIPManager) finalizeCall(call *meowcaller.Call, reason string) {
 	v.hub.Publish("call_log_updated", cl)
 }
 
+// === Interactive In-Call Controls ===
+// Answers, rejects, hangs up, toggles mute/volume/route/camera, and sends reactions or group actions.
 func (v *VoIPManager) Answer() error {
 	v.mu.RLock()
 	call := v.currentCall
@@ -956,6 +968,8 @@ func (v *VoIPManager) AddParticipant(ctx context.Context, target string) error {
 	return call.AddParticipant(ctx, norm)
 }
 
+// === Sailfish OS PulseAudio Routing & Stream Pinning ===
+// Drives droid-hal sink/source port bounces and pins pacat streams to primary audio endpoints with calibrated volume.
 func pactlCommand(args ...string) *exec.Cmd {
 	cmd := exec.Command("pactl", args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
@@ -1327,6 +1341,8 @@ func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, ove
 	}
 }
 
+// === Ringback & Disconnect Tone Synthesis ===
+// Generates smooth 16 kHz ETSI ringback and call-end tones over PulseAudio before or after RTP media runs.
 // appendToneSamples appends a smooth sine-wave tone (with soft raised-cosine fade-in/out to
 // avoid clicks) onto dst at the given sample rate.
 func appendToneSamples(dst []float32, sampleRate int, freqHz float64, durMs int, amp float32) []float32 {
@@ -1615,6 +1631,8 @@ func (v *VoIPManager) playEndTone(route string, reason string, wasAnswered bool)
 	log.Printf("[voip] played end tone (reason=%s, answered=%v, route=%s)", reason, wasAnswered, route)
 }
 
+// === Full-Duplex PulseAudio Audio Bridge ===
+// Pumps non-blocking microphone PCM into meowcaller and plays decoded remote MLow speech via fishwhatsapp-audio.
 // bufferedMicSource continuously drains parec in a background goroutine into a tiny
 // ring channel so meowcaller's 60ms RTP send loop never blocks or accumulates pipe lag.
 type bufferedMicSource struct {
@@ -1851,6 +1869,8 @@ func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
 	}
 }
 
+// === GStreamer H.264 Video Bridge & Media Cleanup ===
+// Decodes remote H.264 access units to JPEG frames, captures Sailfish front camera video, and tears down subprocesses.
 func (v *VoIPManager) startVideoReceiverOnly(call *meowcaller.Call) {
 	v.mu.Lock()
 	if v.decCmd != nil || v.currentCall != call {

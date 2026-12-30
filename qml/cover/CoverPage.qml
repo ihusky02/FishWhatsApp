@@ -1,3 +1,4 @@
+// CoverPage.qml - Sailfish OS active cover displaying WhatsApp connection, unread badge, or active VoIP call status.
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 import "../i18n.js" as Helpers
@@ -5,6 +6,8 @@ import "../i18n.js" as Helpers
 CoverBackground {
     id: cover
 
+    // === Status Backdrop & Summary ===
+    // Renders the gradient cover background along with live call timer or unread message counts.
     Rectangle {
         anchors.fill: parent
         gradient: Gradient {
@@ -83,6 +86,8 @@ CoverBackground {
         }
     }
 
+    // === Context-Aware Cover Actions ===
+    // Switches cover buttons between mute/hangup during calls and refresh/new chat while idle.
     CoverActionList {
         enabled: appWindow.activeCall.active
 

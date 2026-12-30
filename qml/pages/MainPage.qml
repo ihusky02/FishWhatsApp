@@ -1,3 +1,4 @@
+// MainPage.qml - Primary tabbed hub for WhatsApp chats, 24-hour statuses, and VoIP call history.
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 import "../i18n.js" as Helpers
@@ -6,6 +7,8 @@ Page {
     id: mainPage
     objectName: "MainPage"
 
+    // === Tab Models, Debouncing & Diff Synchronization ===
+    // Maintains chats, statuses, and call-log models with in-place diffing to prevent delegate flicker.
     property int currentTab: 0 // 0=Chats, 1=Statuses, 2=Calls
     property bool showArchived: false
     property string searchQuery: ""
@@ -138,6 +141,8 @@ Page {
         onTypingChanged: mainPage.typingRev += 1
     }
 
+    // === Top Header, Active Call Banner & Tab Switcher ===
+    // Hosts the pull-down menu, return-to-call bar, segmented tab strip, and chat search field.
     SilicaFlickable {
         anchors.fill: parent
         contentHeight: parent.height
@@ -265,6 +270,8 @@ Page {
             }
         }
 
+        // === Chats Tab ===
+        // Lists active or archived WhatsApp threads with avatars, typing indicators, unread badges, and context actions.
         // TAB 0: CHATS LIST
         SilicaListView {
             id: chatsList
@@ -453,6 +460,8 @@ Page {
             VerticalScrollDecorator {}
         }
 
+        // === Statuses Tab ===
+        // Displays the compose-status header and recent 24-hour contact statuses with viewed-ring indicators.
         // TAB 1: STATUSES
         SilicaListView {
             id: statusesList
@@ -586,6 +595,8 @@ Page {
             VerticalScrollDecorator {}
         }
 
+        // === Calls Tab ===
+        // Shows a quick-dial launcher and recent incoming/outgoing audio and video VoIP call logs.
         // TAB 2: CALLS HISTORY + QUICK DIAL
         SilicaListView {
             id: callsList

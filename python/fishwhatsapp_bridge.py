@@ -19,6 +19,8 @@ try:
 except ImportError:
     pyotherside = None
 
+# === Daemon Connection & Thread-Local HTTP Client ===
+# Configures the loopback daemon endpoint and maintains reusable keep-alive HTTP connections per thread.
 BASE_URL = os.environ.get("FISHWHATSAPP_URL", "http://127.0.0.1:18745")
 _PARSED_URL = urllib.parse.urlparse(BASE_URL)
 _HTTP_HOST = _PARSED_URL.hostname or "127.0.0.1"
@@ -100,6 +102,8 @@ def get_data_dir():
     return DATA_DIR
 
 
+# === System Locale Detection ===
+# Resolves the active Sailfish OS language and country from environment variables or locale.conf files.
 _DEFAULT_COUNTRY = {
     "pl": "PL", "en": "US", "de": "DE", "fr": "FR", "es": "ES",
     "it": "IT", "fi": "FI", "sv": "SE", "cs": "CZ", "sk": "SK",
@@ -164,6 +168,8 @@ def _py_tr(en_str, pl_str):
     return pl_str if detect_system_locale()["lang"] == "pl" else en_str
 
 
+# === Daemon Lifecycle & SSE Event Stream ===
+# Ensures harbour-fishwhatsappd is running and subscribes to its Server-Sent Events stream for QML.
 def ensure_daemon():
     """Ensure harbour-fishwhatsappd is running locally."""
     res = _request("GET", "/api/health", timeout=2)
@@ -249,6 +255,8 @@ def init_bridge():
     return health
 
 
+# === Session, Pairing & Presence API ===
+# Proxies health checks, QR/phone pairing, connection state, presence, and VoIP toggle calls to the daemon.
 # --- Session & Pairing ---
 
 def get_health():
@@ -287,6 +295,8 @@ def manual_sync():
     return _request("POST", "/api/sync", {}, timeout=10)
 
 
+# === Chats, Contacts & Group Management API ===
+# Lists chats and contacts, updates chat flags, sends typing indicators, and creates WhatsApp groups.
 # --- Chats & Contacts ---
 
 def list_chats(archived=False, query=""):
@@ -327,6 +337,8 @@ def create_group(name, participants):
     return _request("POST", "/api/groups/create", {"name": name, "participants": list(participants)}, timeout=20)
 
 
+# === Messages, Media Transfer & Gallery Export ===
+# Sends/edits/reacts/revokes messages, downloads attachments, and copies downloaded media to user folders.
 # --- Messages & Media ---
 
 def list_messages(jid, limit=80, before=0):
@@ -391,6 +403,8 @@ def save_media_to_gallery(rel_path, media_type="image"):
     return {"ok": True, "path": dst}
 
 
+# === WhatsApp Statuses & VoIP Call Control API ===
+# Exposes status viewing/posting and full 1:1 or group VoIP call controls (answer, mute, route, video, reactions).
 # --- Statuses ---
 
 def list_statuses():
@@ -473,6 +487,8 @@ def add_call_participant(target):
     return _request("POST", "/api/call/add_participant", {"target": target})
 
 
+# === Voice Note (PTT) Recording ===
+# Captures push-to-talk audio via GStreamer Opus or parec WAV for voice message attachments.
 # --- Voice Note (PTT) Recording ---
 
 def start_voice_record():
@@ -556,6 +572,8 @@ def cancel_voice_record():
     return {"ok": True}
 
 
+# === Local Directory Browser ===
+# Lists visible user folders and filters media extensions for the QML file picker page.
 # --- Safe File Picker ---
 
 def list_directory(path="", mode="all"):

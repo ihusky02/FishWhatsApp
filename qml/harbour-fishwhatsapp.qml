@@ -1,3 +1,4 @@
+// harbour-fishwhatsapp.qml - Root ApplicationWindow coordinating PyOtherSide bridge, SSE events, VoIP calls, and audio focus.
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 import Nemo.Policy 1.0
@@ -23,6 +24,8 @@ ApplicationWindow {
         return Helpers.statusTextLabel(uiLang, raw)
     }
 
+    // === Global Session, Call & UI State ===
+    // Stores pairing/connection flags, active VoIP call snapshot, typing/presence maps, and error toasts.
     property bool bridgeReady: false
     property bool paired: false
     property bool connected: false
@@ -99,6 +102,8 @@ ApplicationWindow {
     cover: Component { CoverPage {} }
     allowedOrientations: defaultAllowedOrientations
 
+    // === Sailfish OHM Audio Focus & PyOtherSide Bridge ===
+    // Acquires player audio focus during VoIP calls and boots the Python SSE bridge to harbour-fishwhatsappd.
     // Acquire Sailfish OS OHM "player" audio focus while a VoIP call is active so background
     // music pauses cleanly. IMPORTANT: do NOT use applicationClass: "call" with AudioPlayback /
     // AudioRecorder — Sailfish OHM reserves "call" for cellular modem calls and forces
@@ -166,6 +171,8 @@ ApplicationWindow {
         }
     }
 
+    // === Daemon RPC, State Sync & Call Launchers ===
+    // Invokes bridge endpoints, syncs daemon/call snapshots, and opens PairingPage or CallPage as needed.
     function apiCall(funcName, args, cb) {
         py.call("fishwhatsapp_bridge." + funcName, args || [], function(res) {
             if (cb) cb(res)
@@ -258,6 +265,8 @@ ApplicationWindow {
         })
     }
 
+    // === SSE Event Dispatcher & Media URL Helpers ===
+    // Routes real-time daemon events to page signals and resolves local media, avatar, and typing strings.
     function handleEvent(evt) {
         if (!evt || !evt.type) return
         var t = evt.type
@@ -319,6 +328,8 @@ ApplicationWindow {
         return ""
     }
 
+    // === Floating Error Toast Overlay ===
+    // Displays dismissible red banners at the bottom of the window for call or network failures.
     // Floating error banner for call / network errors
     Rectangle {
         visible: appWindow.errorToast !== ""

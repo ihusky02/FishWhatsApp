@@ -1,3 +1,4 @@
+// ChatInfoPage.qml - Contact and WhatsApp group details view with quick audio/video call buttons and participant roster.
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 import "../i18n.js" as Helpers
@@ -5,6 +6,8 @@ import "../i18n.js" as Helpers
 Page {
     id: infoPage
 
+    // === Chat Metadata & Participant Loader ===
+    // Queries daemon chat info to populate the contact phone, group topic, and member list.
     property string chatJid: ""
     property string chatName: ""
     property string chatPhone: ""
@@ -29,6 +32,8 @@ Page {
 
     Component.onCompleted: loadInfo()
 
+    // === Profile Header, Call Actions & Member List ===
+    // Displays the avatar, identity info, audio/video call triggers, and clickable group participants.
     SilicaFlickable {
         anchors.fill: parent
         contentHeight: col.height + Theme.paddingLarge * 2

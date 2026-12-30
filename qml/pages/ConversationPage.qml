@@ -1,3 +1,4 @@
+// ConversationPage.qml - Full WhatsApp chat screen with media bubbles, voice notes, replies, reactions, and VoIP buttons.
 import QtQuick 2.0
 import QtMultimedia 5.6
 import Sailfish.Silica 1.0
@@ -7,6 +8,8 @@ Page {
     id: convPage
     objectName: "ConversationPage"
 
+    // === Conversation State, Audio Player & Typing Timers ===
+    // Tracks reply/edit drafts, voice note recording/playback, and typing-state debounce timers.
     property string chatJid: ""
     property string chatName: ""
     property string chatPhone: ""
@@ -24,6 +27,7 @@ Page {
     property int recordSeconds: 0
     property string playingAudioId: ""
     property double lastTypingSentMs: 0
+    readonly property bool isLightAmbience: (palette ? palette.colorScheme : Theme.colorScheme) === Theme.DarkOnLight
 
     ListModel { id: msgModel }
 
@@ -48,6 +52,8 @@ Page {
         onTriggered: appWindow.apiCall("send_typing", [convPage.chatJid, "paused"])
     }
 
+    // === Message Loading, Normalization & Dispatch Actions ===
+    // Fetches history, formats reaction summaries, sends text/edits/media, and manages PTT voice recordings.
     function updateSubtitle() {
         var t = appWindow.typingTextFor(chatJid)
         if (t !== "") {
@@ -187,6 +193,8 @@ Page {
         appWindow.apiCall("cancel_voice_record", [])
     }
 
+    // === Real-Time SSE Event Sync ===
+    // Appends incoming messages, patches edits/deletions/acks/reactions in place, and updates presence subtitles.
     Component.onCompleted: {
         updateSubtitle()
         loadMessages(true)
@@ -248,6 +256,8 @@ Page {
         }
     }
 
+    // === Conversation Header & VoIP Call Buttons ===
+    // Shows the peer/group avatar, live presence or typing status, info launcher, and audio/video call buttons.
     // Header bar with avatar, subtitle & VoIP call buttons
     Item {
         id: headerBar
@@ -260,7 +270,7 @@ Page {
 
         Rectangle {
             anchors.fill: parent
-            color: Theme.rgba("#075E54", 0.55)
+            color: convPage.isLightAmbience ? Theme.rgba("#075E54", 0.92) : Theme.rgba("#075E54", 0.55)
         }
 
         BackgroundItem {
@@ -320,14 +330,14 @@ Page {
                         text: convPage.chatName
                         font.pixelSize: Theme.fontSizeMedium
                         font.bold: true
-                        color: Theme.primaryColor
+                        color: "#FFFFFF"
                         truncationMode: TruncationMode.Fade
                         width: parent.width
                     }
                     Label {
                         text: convPage.subtitleText
                         font.pixelSize: Theme.fontSizeExtraSmall
-                        color: convPage.subtitleText === appWindow.tr("online") || appWindow.typingTextFor(convPage.chatJid) !== "" ? "#25D366" : Theme.secondaryColor
+                        color: convPage.subtitleText === appWindow.tr("online") || appWindow.typingTextFor(convPage.chatJid) !== "" ? "#69F0AE" : Theme.rgba("#FFFFFF", 0.80)
                         truncationMode: TruncationMode.Fade
                         width: parent.width
                     }
@@ -345,13 +355,13 @@ Page {
             spacing: 0
 
             IconButton {
-                icon.source: "image://theme/icon-m-call"
+                icon.source: "image://theme/icon-m-call?#FFFFFF"
                 onClicked: convPage.isGroup
                            ? appWindow.startGroupCall(convPage.chatJid, false)
                            : appWindow.startVoiceCall(convPage.chatJid)
             }
             IconButton {
-                icon.source: "image://theme/icon-m-video"
+                icon.source: "image://theme/icon-m-video?#FFFFFF"
                 onClicked: convPage.isGroup
                            ? appWindow.startGroupCall(convPage.chatJid, true)
                            : appWindow.startVideoCall(convPage.chatJid)
@@ -359,6 +369,8 @@ Page {
         }
     }
 
+    // === Message History & Media Bubble List ===
+    // Renders quotes, images, voice players, downloadable media, delivery ticks, reaction pills, and context menus.
     // Messages list
     SilicaListView {
         id: msgList
@@ -523,7 +535,7 @@ Page {
                             Label {
                                 text: model.quote_text || ""
                                 font.pixelSize: Theme.fontSizeTiny
-                                color: Theme.secondaryColor
+                                color: Theme.rgba("#FFFFFF", 0.80)
                                 width: parent.width
                                 maximumLineCount: 2
                                 wrapMode: Text.Wrap
@@ -537,7 +549,7 @@ Page {
                         text: appWindow.tr("message_deleted")
                         font.italic: true
                         font.pixelSize: Theme.fontSizeSmall
-                        color: Theme.secondaryColor
+                        color: Theme.rgba("#FFFFFF", 0.72)
                     }
 
                     // Image or Sticker inline preview
@@ -570,7 +582,9 @@ Page {
                         width: Math.min(msgList.width * 0.68, Theme.dp(320))
 
                         IconButton {
-                            icon.source: convPage.playingAudioId === model.id ? "image://theme/icon-m-pause" : "image://theme/icon-m-play"
+                            icon.source: convPage.playingAudioId === model.id
+                                         ? "image://theme/icon-m-pause?#FFFFFF"
+                                         : "image://theme/icon-m-play?#FFFFFF"
                             onClicked: {
                                 if (convPage.playingAudioId === model.id) {
                                     voicePlayer.stop()
@@ -596,13 +610,13 @@ Page {
                             Label {
                                 text: appWindow.tr("voice_message")
                                 font.pixelSize: Theme.fontSizeSmall
-                                color: Theme.primaryColor
+                                color: "#FFFFFF"
                             }
                             Label {
                                 text: (model.media_duration > 0 ? Helpers.formatDuration(model.media_duration) : "") +
                                       (model.media_size > 0 ? (" • " + Helpers.formatSize(model.media_size)) : "")
                                 font.pixelSize: Theme.fontSizeTiny
-                                color: Theme.secondaryColor
+                                color: Theme.rgba("#FFFFFF", 0.75)
                             }
                         }
                     }
@@ -697,6 +711,7 @@ Page {
                     anchors.centerIn: parent
                     text: model.reactions_str
                     font.pixelSize: Theme.fontSizeExtraSmall
+                    color: "#FFFFFF"
                 }
             }
         }
@@ -704,6 +719,8 @@ Page {
         VerticalScrollDecorator {}
     }
 
+    // === Bottom Reply/Edit Banner, Voice Recorder & Composer ===
+    // Displays active reply/edit previews, the red voice recording bar, and the auto-sizing text/mic input row.
     // Bottom composer area (Reply/Edit banner + Voice Recording bar + Text Input)
     Column {
         id: composerCol
@@ -718,7 +735,13 @@ Page {
             visible: convPage.replyToId !== "" || convPage.editingMsgId !== ""
             width: parent.width
             height: Theme.itemSizeSmall
-            color: Theme.rgba("#1F2C34", 0.95)
+            color: convPage.isLightAmbience ? Theme.rgba("#E5E9EC", 0.96) : Theme.rgba("#1F2C34", 0.95)
+
+            Rectangle {
+                anchors { top: parent.top; left: parent.left; right: parent.right }
+                height: 1
+                color: convPage.isLightAmbience ? Theme.rgba("#000000", 0.12) : Theme.rgba("#FFFFFF", 0.10)
+            }
 
             Row {
                 anchors {
@@ -735,12 +758,12 @@ Page {
                         text: convPage.editingMsgId !== "" ? appWindow.tr("editing_message") : appWindow.tr("reply_to", { sender: convPage.replyToSender })
                         font.pixelSize: Theme.fontSizeTiny
                         font.bold: true
-                        color: "#25D366"
+                        color: convPage.isLightAmbience ? "#008069" : "#25D366"
                     }
                     Label {
                         text: convPage.editingMsgId !== "" ? appWindow.tr("type_new_text_below") : convPage.replyToText
                         font.pixelSize: Theme.fontSizeExtraSmall
-                        color: Theme.secondaryColor
+                        color: convPage.isLightAmbience ? Theme.rgba("#111B21", 0.72) : Theme.rgba("#FFFFFF", 0.72)
                         width: parent.width
                         truncationMode: TruncationMode.Fade
                     }
@@ -749,7 +772,7 @@ Page {
                 IconButton {
                     id: cancelBannerBtn
                     anchors.verticalCenter: parent.verticalCenter
-                    icon.source: "image://theme/icon-m-clear"
+                    icon.source: "image://theme/icon-m-clear?" + (convPage.isLightAmbience ? "#111B21" : "#FFFFFF")
                     onClicked: {
                         convPage.replyToId = ""
                         convPage.editingMsgId = ""
@@ -775,7 +798,7 @@ Page {
 
                 IconButton {
                     anchors.verticalCenter: parent.verticalCenter
-                    icon.source: "image://theme/icon-m-delete"
+                    icon.source: "image://theme/icon-m-delete?#FFFFFF"
                     onClicked: cancelVoiceRecord()
                 }
 
@@ -790,18 +813,24 @@ Page {
 
                 IconButton {
                     anchors.verticalCenter: parent.verticalCenter
-                    icon.source: "image://theme/icon-m-send"
+                    icon.source: "image://theme/icon-m-send?#FFFFFF"
                     onClicked: toggleVoiceRecord()
                 }
             }
         }
 
-        // Standard composer bar
+        // Standard composer bar (adapts cleanly to Snow White / DarkOnLight and dark ambiences)
         Rectangle {
             visible: !convPage.recordingVoice
             width: parent.width
-            height: Math.max(Theme.itemSizeMedium, inputField.height + Theme.paddingSmall)
-            color: Theme.rgba("#111B21", 0.95)
+            height: Math.max(Theme.itemSizeMedium, inputField.height + Theme.paddingMedium)
+            color: convPage.isLightAmbience ? Theme.rgba("#FFFFFF", 0.96) : Theme.rgba("#1F2C34", 0.96)
+
+            Rectangle {
+                anchors { top: parent.top; left: parent.left; right: parent.right }
+                height: 1
+                color: convPage.isLightAmbience ? Theme.rgba("#000000", 0.14) : Theme.rgba("#FFFFFF", 0.12)
+            }
 
             Row {
                 anchors {
@@ -816,24 +845,39 @@ Page {
                 IconButton {
                     id: attachBtn
                     anchors.verticalCenter: parent.verticalCenter
-                    icon.source: "image://theme/icon-m-attach"
+                    icon.source: "image://theme/icon-m-attach?" + (convPage.isLightAmbience ? "#2A3942" : "#FFFFFF")
                     onClicked: openPicker("all")
                 }
 
-                TextArea {
-                    id: inputField
+                Rectangle {
+                    id: inputPill
+                    anchors.verticalCenter: parent.verticalCenter
                     width: parent.width - attachBtn.width - sendOrMicBtn.width - 8
-                    placeholderText: appWindow.tr("message_placeholder")
-                    labelVisible: false
-                    height: Math.min(Theme.itemSizeExtraLarge * 1.5, Math.max(Theme.itemSizeSmall, implicitHeight))
-                    onTextChanged: {
-                        if (text.length > 0) {
-                            var nowMs = Date.now()
-                            if (nowMs - convPage.lastTypingSentMs >= 10000) {
-                                convPage.lastTypingSentMs = nowMs
-                                appWindow.apiCall("send_typing", [convPage.chatJid, "composing"])
+                    height: Math.max(Theme.itemSizeSmall, inputField.height)
+                    radius: Theme.paddingMedium
+                    color: convPage.isLightAmbience ? "#F0F2F5" : "#2A3942"
+                    border.width: 1
+                    border.color: convPage.isLightAmbience ? Theme.rgba("#000000", 0.10) : Theme.rgba("#FFFFFF", 0.10)
+
+                    TextArea {
+                        id: inputField
+                        width: parent.width
+                        anchors.verticalCenter: parent.verticalCenter
+                        placeholderText: appWindow.tr("message_placeholder")
+                        color: convPage.isLightAmbience ? "#111B21" : "#FFFFFF"
+                        placeholderColor: convPage.isLightAmbience ? "#54656F" : Theme.rgba("#FFFFFF", 0.68)
+                        labelVisible: false
+                        backgroundStyle: TextEditor.NoBackground
+                        height: Math.min(Theme.itemSizeExtraLarge * 1.5, Math.max(Theme.itemSizeSmall, implicitHeight))
+                        onTextChanged: {
+                            if (text.length > 0) {
+                                var nowMs = Date.now()
+                                if (nowMs - convPage.lastTypingSentMs >= 10000) {
+                                    convPage.lastTypingSentMs = nowMs
+                                    appWindow.apiCall("send_typing", [convPage.chatJid, "composing"])
+                                }
+                                typingStopTimer.restart()
                             }
-                            typingStopTimer.restart()
                         }
                     }
                 }
@@ -841,11 +885,13 @@ Page {
                 IconButton {
                     id: sendOrMicBtn
                     anchors.verticalCenter: parent.verticalCenter
-                    icon.source: inputField.text.trim().length > 0
-                                 ? "image://theme/icon-m-send"
-                                 : "image://theme/icon-m-mic"
+                    readonly property bool hasDraftText: inputField.text.trim().length > 0
+                    icon.source: (hasDraftText ? "image://theme/icon-m-send?" : "image://theme/icon-m-mic?")
+                                 + (hasDraftText
+                                    ? (convPage.isLightAmbience ? "#008069" : "#25D366")
+                                    : (convPage.isLightAmbience ? "#2A3942" : "#FFFFFF"))
                     onClicked: {
-                        if (inputField.text.trim().length > 0) {
+                        if (hasDraftText) {
                             sendCurrentText()
                         } else {
                             toggleVoiceRecord()

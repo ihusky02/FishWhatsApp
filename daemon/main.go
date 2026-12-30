@@ -1,5 +1,7 @@
 package main
 
+// main.go - Entry point for harbour-fishwhatsappd managing the SSE hub, logging, SQLite store, WhatsApp engine, and HTTP API.
+
 import (
 	"context"
 	"encoding/json"
@@ -15,6 +17,8 @@ import (
 	"time"
 )
 
+// === Server-Sent Events Broadcast Hub ===
+// Tracks connected QML bridge subscribers and broadcasts real-time WhatsApp and VoIP state updates.
 type SSEEvent struct {
 	Type string `json:"type"`
 	Data any    `json:"data"`
@@ -64,6 +68,8 @@ func (h *EventHub) Publish(eventType string, data any) {
 	h.mu.RUnlock()
 }
 
+// === Storage Paths & Log Rotation ===
+// Resolves the per-user data directory and mirrors daemon logs to stderr and a size-capped log file.
 func defaultDataDir() string {
 	if d := os.Getenv("FISHWHATSAPP_DATA_DIR"); d != "" {
 		return d
@@ -92,6 +98,8 @@ func setupDaemonLogging(dataDir string) (*os.File, io.Writer) {
 	return f, mw
 }
 
+// === Daemon Startup & Graceful Shutdown ===
+// Initializes storage, D-Bus notifications, WhatsApp/VoIP managers, and the loopback HTTP server.
 func main() {
 	addr := flag.String("addr", "127.0.0.1:18745", "local HTTP/SSE listen address")
 	dataDir := flag.String("data", defaultDataDir(), "data directory for databases and media")

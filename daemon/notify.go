@@ -1,5 +1,7 @@
 package main
 
+// notify.go - Sailfish OS Lipstick D-Bus notifications and NGFD ringtone/feedback controller.
+
 import (
 	"log"
 	"os/exec"
@@ -10,6 +12,8 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
+// === Notifier State & D-Bus Connection Lifecycle ===
+// Maintains auto-reconnecting session and system D-Bus connections for Lipstick notifications and NGFD.
 const (
 	// Sailfish OS NGFD chat.ini:
 	//   - "chat_exists" plays im.alert.tone sound + PatternCommunicationIM LED
@@ -106,6 +110,8 @@ func (n *Notifier) resetSystemConn() {
 	}
 }
 
+// === Incoming Message Notifications ===
+// Posts persistent, per-chat grouped Sailfish OS IM notifications with NGFD sound, LED, and vibration hints.
 func buildMessageNotificationHints(chatJID, title, body string, unreadCount int, now time.Time) map[string]dbus.Variant {
 	if unreadCount < 1 {
 		unreadCount = 1
@@ -223,6 +229,8 @@ func (n *Notifier) ClearChat(chatJID string) {
 	}
 }
 
+// === Incoming VoIP Call Alerts & NGFD Ringtone ===
+// Raises high-urgency call banners, launches the UI if closed, and starts or stops the NGFD ringtone.
 func (n *Notifier) NotifyIncomingCall(callerName string, isVideo bool) {
 	kind := trDaemon("incoming_voice_call")
 	if isVideo {

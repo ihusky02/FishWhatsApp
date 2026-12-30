@@ -1,3 +1,4 @@
+// PairingPage.qml - Linked-device onboarding screen supporting WhatsApp QR code scanning and 8-char phone pairing.
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 
@@ -5,12 +6,16 @@ Page {
     id: pairingPage
     objectName: "PairingPage"
 
+    // === Pairing Mode State ===
+    // Tracks whether QR or phone-number pairing is selected along with request progress and error messages.
     property bool usePhoneMode: false
     property bool requestingCode: false
     property string errorText: ""
 
     allowedOrientations: Orientation.All
 
+    // === QR Code & Phone Pairing UI ===
+    // Renders the mode toggle, live daemon-generated QR image, phone pairing code form, and status feedback.
     SilicaFlickable {
         anchors.fill: parent
         contentHeight: col.height + Theme.paddingLarge * 2

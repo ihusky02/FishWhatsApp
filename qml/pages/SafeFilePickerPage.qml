@@ -1,3 +1,4 @@
+// SafeFilePickerPage.qml - Lightweight local file browser for selecting photos, videos, audio, or documents to send.
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 import "../i18n.js" as Helpers
@@ -5,6 +6,8 @@ import "../i18n.js" as Helpers
 Page {
     id: pickerPage
 
+    // === Directory State & Bridge Loader ===
+    // Queries filtered directory entries from fishwhatsapp_bridge.py and emits fileSelected upon pick.
     property string mode: "all" // all, image, video, audio
     property string currentPath: ""
     property string parentPath: ""
@@ -28,6 +31,8 @@ Page {
 
     Component.onCompleted: loadDir("")
 
+    // === Folder Shortcuts & File List View ===
+    // Provides quick navigation to Pictures/Downloads/Home and lists directories and media files with sizes.
     SilicaListView {
         anchors.fill: parent
         model: filesModel

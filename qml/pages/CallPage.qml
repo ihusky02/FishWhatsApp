@@ -1,3 +1,4 @@
+// CallPage.qml - Full-screen Sailfish Silica VoIP audio/video call view with volume keys, video feed, and reactions.
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 import Nemo.Policy 1.0
@@ -8,6 +9,8 @@ Page {
     objectName: "CallPage"
     focus: true
 
+    // === Call Timers, Volume Keys & Lifecycle ===
+    // Binds hardware volume keys, tracks live call duration, polls remote video frames, and auto-closes after hangup.
     property int liveSeconds: 0
     property int videoFrameSeq: 0
     property bool showReactions: false
@@ -84,6 +87,8 @@ Page {
         }
     }
 
+    // === Call Backdrop & Remote Video Canvas ===
+    // Draws the WhatsApp ambient call gradient and renders incoming decoded H.264 JPEG video frames.
     // Ambient dark WhatsApp call gradient background
     Rectangle {
         anchors.fill: parent
@@ -105,6 +110,8 @@ Page {
         source: visible ? (appWindow.daemonUrl + "/api/call/video/remote.jpg?seq=" + callPage.videoFrameSeq) : ""
     }
 
+    // === Caller Identity, Phase & Video Upgrade Header ===
+    // Displays E2EE codec status, avatar or caller name, group participants, and mid-call video upgrade prompts.
     // Top info overlay
     Column {
         anchors {
@@ -228,6 +235,8 @@ Page {
         }
     }
 
+    // === In-Call Controls, Volume Slider & Answer/Hangup Actions ===
+    // Provides incoming Answer/Reject buttons and active-call volume, mute, audio route, video, reactions, and hangup controls.
     // Bottom Call Controls
     Column {
         anchors {
@@ -283,7 +292,7 @@ Page {
                     color: "#E53935"
                     IconButton {
                         anchors.centerIn: parent
-                        icon.source: "image://theme/icon-m-call"
+                        icon.source: "image://theme/icon-m-call?#FFFFFF"
                         rotation: 135
                         onClicked: appWindow.apiCall("reject_call", [])
                     }
@@ -305,7 +314,7 @@ Page {
                     color: "#25D366"
                     IconButton {
                         anchors.centerIn: parent
-                        icon.source: "image://theme/icon-m-call"
+                        icon.source: "image://theme/icon-m-call?#FFFFFF"
                         onClicked: appWindow.apiCall("answer_call", [])
                     }
                 }
@@ -332,7 +341,7 @@ Page {
 
                 IconButton {
                     anchors.verticalCenter: parent.verticalCenter
-                    icon.source: "image://theme/icon-m-remove"
+                    icon.source: "image://theme/icon-m-remove?#FFFFFF"
                     onClicked: callPage.stepCallVolume(-8)
                 }
 
@@ -352,7 +361,7 @@ Page {
 
                 IconButton {
                     anchors.verticalCenter: parent.verticalCenter
-                    icon.source: "image://theme/icon-m-add"
+                    icon.source: "image://theme/icon-m-add?#FFFFFF"
                     onClicked: callPage.stepCallVolume(8)
                 }
             }
@@ -371,7 +380,7 @@ Page {
                         color: appWindow.activeCall.muted ? "#FFFFFF" : Theme.rgba("#FFFFFF", 0.16)
                         IconButton {
                             anchors.centerIn: parent
-                            icon.source: "image://theme/icon-m-mic-mute"
+                            icon.source: "image://theme/icon-m-mic-mute?" + (appWindow.activeCall.muted ? "#111B21" : "#FFFFFF")
                             onClicked: appWindow.apiCall("set_call_muted", [!appWindow.activeCall.muted])
                         }
                     }
@@ -393,7 +402,7 @@ Page {
                         color: appWindow.activeCall.audio_route === "speaker" ? "#25D366" : Theme.rgba("#FFFFFF", 0.16)
                         IconButton {
                             anchors.centerIn: parent
-                            icon.source: "image://theme/icon-m-speaker-on"
+                            icon.source: "image://theme/icon-m-speaker-on?#FFFFFF"
                             onClicked: {
                                 var next = appWindow.activeCall.audio_route === "speaker" ? "earpiece" : "speaker"
                                 appWindow.apiCall("set_call_route", [next])
@@ -418,7 +427,7 @@ Page {
                         color: appWindow.activeCall.sending_video ? "#25D366" : Theme.rgba("#FFFFFF", 0.16)
                         IconButton {
                             anchors.centerIn: parent
-                            icon.source: "image://theme/icon-m-video"
+                            icon.source: "image://theme/icon-m-video?#FFFFFF"
                             onClicked: appWindow.apiCall("set_call_video", [!appWindow.activeCall.sending_video, false])
                         }
                     }
@@ -467,7 +476,7 @@ Page {
 
                 IconButton {
                     anchors.centerIn: parent
-                    icon.source: "image://theme/icon-m-call"
+                    icon.source: "image://theme/icon-m-call?#FFFFFF"
                     rotation: 135
                     onClicked: {
                         appWindow.apiCall("hangup_call", [])

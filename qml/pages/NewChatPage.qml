@@ -1,3 +1,4 @@
+// NewChatPage.qml - Contact search, direct phone dialer, and new WhatsApp group creator.
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 import "../i18n.js" as Helpers
@@ -5,6 +6,8 @@ import "../i18n.js" as Helpers
 Page {
     id: newChatPage
 
+    // === Contact Search & Group Selection State ===
+    // Debounces contact queries, patches ListModel rows in place, and tracks selected members for group creation.
     property bool dialMode: false
     property bool groupMode: false
     property string query: ""
@@ -78,6 +81,8 @@ Page {
 
     Component.onCompleted: loadContacts()
 
+    // === Mode Switcher, Direct Phone Input & Group Creator ===
+    // Hosts 1:1/group mode controls, direct phone chat/call actions, group naming, and the contact search bar.
     Column {
         id: topArea
         anchors {
@@ -208,6 +213,8 @@ Page {
         }
     }
 
+    // === Filtered WhatsApp Contacts List ===
+    // Lists matching WhatsApp contacts to open a chat, toggle group membership, or start a VoIP call.
     SilicaListView {
         id: contactsList
         anchors {

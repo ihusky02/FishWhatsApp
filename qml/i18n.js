@@ -1,5 +1,8 @@
 .pragma library
+// i18n.js - English/Polish string catalog and formatting helpers for the FishWhatsApp QML UI.
 
+// === Localized String Catalog ===
+// Contains English and Polish UI labels covering chats, statuses, VoIP calls, pairing, and settings.
 var STRINGS = {
     en: {
         // Common & Status
@@ -400,6 +403,8 @@ var STRINGS = {
     }
 }
 
+// === Translation & Formatting Helpers ===
+// Normalizes locale codes, interpolates tokens, and formats timestamps, durations, sizes, avatars, and phone numbers.
 function normalizeLang(raw) {
     if (!raw) return "en"
     var low = String(raw).toLowerCase().trim()

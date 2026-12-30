@@ -1,3 +1,4 @@
+// StatusPage.qml - Dual-mode page for viewing a 24-hour WhatsApp status or composing a new text/photo status.
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 import "../i18n.js" as Helpers
@@ -5,12 +6,16 @@ import "../i18n.js" as Helpers
 Page {
     id: statusPage
 
+    // === Status Page Mode & Draft State ===
+    // Controls viewer vs. composer mode, background color choice, optional photo attachment, and publish state.
     property bool composeMode: false
     property var statusObj: ({})
     property string selectedImagePath: ""
     property string selectedBgColor: "#128C7E"
     property bool posting: false
 
+    // === Full-Screen Status Viewer ===
+    // Renders a received text or image status with sender header, timestamp, and optional caption.
     // Viewer mode
     Rectangle {
         visible: !composeMode
@@ -73,6 +78,8 @@ Page {
         }
     }
 
+    // === Status Composer Form ===
+    // Lets the user enter status text, choose a backdrop color, attach an optional photo, and publish.
     // Compose mode
     SilicaFlickable {
         visible: composeMode
@@ -104,7 +111,7 @@ Page {
                         radius: width / 2
                         color: modelData
                         border.width: statusPage.selectedBgColor === modelData ? 4 : 0
-                        border.color: "#FFFFFF"
+                        border.color: Theme.primaryColor
                         MouseArea {
                             anchors.fill: parent
                             onClicked: statusPage.selectedBgColor = modelData

@@ -1,5 +1,7 @@
 package main
 
+// wa.go - WhatsApp multi-device session manager built on hypermeow/whatsmeow handling pairing, sync, messaging, media, and presence.
+
 import (
 	"context"
 	"database/sql"
@@ -32,6 +34,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// === Connection State, Media Metadata & WAManager Struct ===
+// Defines serializable session state, downloadable media metadata, and the core WAManager fields.
 type StoredMediaMeta struct {
 	Type          string `json:"type"`
 	URL           string `json:"url"`
@@ -87,6 +91,8 @@ type WAManager struct {
 	rootCtx       context.Context
 }
 
+// === Client Identity, Logging & Manager Initialization ===
+// Configures Chrome/Linux companion properties, adapts whatsmeow logging, and initializes SQLite plus VoIP hooks.
 func configureClientIdentity() {
 	// Present as a standard Chrome on Linux Linked Device instead of default "whatsmeow 0.1.0"
 	wastore.DeviceProps.Os = proto.String("Linux")
@@ -203,6 +209,8 @@ func (m *WAManager) Close() {
 	}
 }
 
+// === Session State, Pairing, Reconnect & Logout ===
+// Manages WhatsApp Web version checks, QR/phone-code linked-device pairing, foreground presence, and unlinking.
 func (m *WAManager) State() ConnectionState {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -412,6 +420,8 @@ func (m *WAManager) Reconnect() error {
 	return m.cli.Connect()
 }
 
+// === WhatsApp Event Dispatcher ===
+// Processes connection lifecycle, contact updates, group changes, history sync, messages, receipts, and presence events.
 func (m *WAManager) handleEvent(raw any) {
 	switch evt := raw.(type) {
 	case *events.Connected:
@@ -552,6 +562,8 @@ func (m *WAManager) handleEvent(raw any) {
 	}
 }
 
+// === Contact Name Resolution, LID Mapping & Group Sync ===
+// Maps WhatsApp LIDs to phone numbers from local SQLite and rate-limits group title queries.
 func (m *WAManager) phoneDigitsForJID(jid types.JID) string {
 	switch jid.Server {
 	case types.DefaultUserServer, types.LegacyUserServer:
@@ -813,6 +825,8 @@ func (m *WAManager) SyncContactsAndGroups(ctx context.Context, forceGroups bool)
 	m.hub.Publish("chat_updated", map[string]any{"sync": true})
 }
 
+// === History Sync, Incoming Messages & Status Ingestion ===
+// Imports linked-device history, persists incoming chats/statuses, unwraps E2EE payloads, and triggers notifications.
 func (m *WAManager) handleHistorySync(evt *events.HistorySync) {
 	if evt == nil || evt.Data == nil {
 		return
@@ -1014,6 +1028,8 @@ func (m *WAManager) handleIncomingStatus(evt *events.Message) {
 	m.hub.Publish("status_updated", st)
 }
 
+// === Message Decoding, Receipts & Typing Presence ===
+// Extracts text, quotes, media, polls, edits, revokes, and reactions from protobuf messages and handles receipts.
 func unwrapMessage(msg *waE2E.Message) *waE2E.Message {
 	if msg == nil {
 		return nil
@@ -1351,6 +1367,8 @@ func (m *WAManager) handleChatPresence(evt *events.ChatPresence) {
 	})
 }
 
+// === Media Storage, On-Demand Downloads & Avatar Worker ===
+// Writes encrypted-then-decrypted media files to disk and caches profile pictures via a rate-limited background queue.
 func (m *WAManager) saveMediaFile(id, mimeType, origName string, data []byte) (string, error) {
 	ext := ""
 	if origName != "" {
@@ -1541,6 +1559,8 @@ func (m *WAManager) fetchAvatarOnce(ctx context.Context, jidStr string) string {
 	return safe
 }
 
+// === Outgoing Messages, Edits, Reactions, Media & Statuses ===
+// Sends text replies, edits, revokes, emoji reactions, uploaded media attachments, and 24-hour WhatsApp statuses.
 func parseTargetJID(target string) (types.JID, error) {
 	t := strings.TrimSpace(target)
 	if strings.Contains(t, "@") {
@@ -1928,6 +1948,8 @@ func (m *WAManager) SendStatus(ctx context.Context, text, filePath, bgColor stri
 	return nil
 }
 
+// === Read Receipts, Typing Indicators, Presence & Group Info ===
+// Sends throttled read/typing signals, subscribes to contact presence, creates groups, and fetches group details.
 func (m *WAManager) MarkChatRead(ctx context.Context, chatJID string) error {
 	ids, _ := m.store.UnreadIncomingMessageIDs(chatJID)
 	m.store.MarkIncomingReadLocally(chatJID)

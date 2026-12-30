@@ -10,6 +10,12 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ## What's New
 
+### Latest Improvements — Light Ambience Contrast, Brighter Composer & Cleaner Updates
+
+- **Light Ambience (Snow White / Airy) & Dark Ambience Contrast:** Updated the conversation screen, message composer bar, text input field, and adjacent attachment/microphone/send buttons to adapt cleanly to Sailfish OS light (`Theme.DarkOnLight`) and dark ambiences with crisp, readable icons and text.
+- **Consistent Contrast Across Chat, VoIP & Status Screens:** Added explicit icon and label contrast on chat headers, dark message bubbles (quotes, voice note controls, reactions), VoIP call buttons (including active mute state), and status background swatches.
+- **Automatic UI Reload on Upgrade:** Updated `install.sh` to close any running FishWhatsApp UI instance during installation so updated QML layouts take effect immediately on next launch.
+
 ### `v0.1.5` — Reliable Sailfish OS Events View Notifications, Audible NGFD IM Alerts, VoIP Mic Fix & RPM Packaging
 
 - **Fixed silent IM notifications (`x-nemo-feedback = "chat_exists,chat"`):** On Sailfish OS NGFD (`/usr/share/ngfd/events.d/chat.ini`), overriding `x-nemo.messaging.im` with `"chat"` alone only triggered silent haptic vibration without sound. Switching to `"chat_exists,chat"` restores the native Sailfish OS IM alert tone (`im.alert.tone`), LED pulse (`PatternCommunicationIM`), and haptic vibration on every incoming message.

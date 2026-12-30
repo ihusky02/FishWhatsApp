@@ -28,6 +28,8 @@ LOCAL_MODE=0
 KEEP_DATA=0
 REMOTE=""
 
+# === Argument Parsing ===
+# Parses CLI flags for local execution, remote SSH target, and optional user-data retention.
 for arg in "$@"; do
     case "$arg" in
         --local)      LOCAL_MODE=1 ;;
@@ -48,6 +50,8 @@ for arg in "$@"; do
     esac
 done
 
+# === Remote SSH Uninstallation ===
+# Uploads the uninstaller script to the target device and invokes it remotely as root.
 # Remote SSH mode
 if [ "$LOCAL_MODE" -eq 0 ] && [ -n "$REMOTE" ]; then
     case "$REMOTE" in
@@ -74,6 +78,8 @@ if [ "$LOCAL_MODE" -eq 0 ] && [ -n "$REMOTE" ]; then
     exit 0
 fi
 
+# === Privilege Elevation & Self-Relocation ===
+# Elevates via devel-su when needed and copies itself to /tmp before removing /usr/share files.
 # Auto-elevate with devel-su on device
 if [ "$(id -u)" -ne 0 ]; then
     if command -v devel-su >/dev/null 2>&1; then
@@ -111,6 +117,8 @@ DEF_HOME="/home/${DEF_USER}"
 DEF_UID="$(id -u "$DEF_USER" 2>/dev/null || echo 100000)"
 USER_ENV="XDG_RUNTIME_DIR=/run/user/${DEF_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${DEF_UID}/dbus/user_bus_socket"
 
+# === Daemon Stop & System File Removal ===
+# Disables harbour-fishwhatsappd, terminates UI/audio helpers, and removes binaries, units, and icons.
 echo "Uninstalling ${APP_TITLE} (${APP_NAME})..."
 
 # 1. Stop and disable background daemon + close running UI
@@ -136,6 +144,8 @@ done
 
 su - "$DEF_USER" -c "${USER_ENV} systemctl --user daemon-reload" 2>/dev/null || true
 
+# === User Data Purge & Cache Refresh ===
+# Purges WhatsApp session/history/media unless --keep-data is passed, then updates desktop/icon caches.
 # 3. Remove all per-user WhatsApp session, chat history, media, config, and cache (unless --keep-data)
 if [ "$KEEP_DATA" -eq 0 ]; then
     echo "Purging all per-user ${APP_TITLE} data (session, chats, media, config, cache)..."

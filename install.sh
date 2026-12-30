@@ -11,6 +11,8 @@ APP_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 APP_NAME="harbour-fishwhatsapp"
 DAEMON_NAME="harbour-fishwhatsappd"
 
+# === Remote Cross-Compilation & SSH Deployment ===
+# Cross-compiles the Go daemon for linux/arm64, uploads the bundle over SSH, and runs local setup.
 if [ $# -ge 1 ] && [ "$1" != "--local" ]; then
     REMOTE="$1"
     GO_BIN="${GO_BIN:-$(command -v go || echo "$HOME/.local/bin/go")}"
@@ -31,6 +33,8 @@ if [ $# -ge 1 ] && [ "$1" != "--local" ]; then
     exit 0
 fi
 
+# === Privilege Check & Daemon Shutdown ===
+# Verifies root privileges and stops any active harbour-fishwhatsappd instance before replacing binaries.
 if [ "$(id -u)" -ne 0 ]; then
     echo "ERROR: Please run as root (devel-su ./install.sh --local)" >&2
     exit 1
@@ -40,11 +44,14 @@ DEF_USER="defaultuser"
 [ -d /home/defaultuser ] || DEF_USER="nemo"
 UID_NUM="$(id -u "${DEF_USER}")"
 
-echo "Stopping existing ${DAEMON_NAME} if running..."
+echo "Stopping existing ${DAEMON_NAME} and GUI if running..."
 su - "${DEF_USER}" -c "XDG_RUNTIME_DIR=/run/user/${UID_NUM} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${UID_NUM}/dbus/user_bus_socket systemctl --user stop ${DAEMON_NAME}.service" 2>/dev/null || true
+pkill -f "[s]ailfish-qml ${APP_NAME}" 2>/dev/null || true
 pkill -x "${DAEMON_NAME}" 2>/dev/null || true
 sleep 0.5
 
+# === File, Audio Policy & Icon Installation ===
+# Installs QML/Python assets, daemon binary, systemd unit, PulseAudio VoIP routing policy, and icons.
 echo "Installing FishWhatsApp into /usr/share/${APP_NAME} and /usr/bin/${DAEMON_NAME}..."
 mkdir -p \
     "/usr/share/${APP_NAME}/qml/pages" \
@@ -83,6 +90,8 @@ for sz in 86 108 128 172; do
     fi
 done
 
+# === Permissions, User Service Activation & Cache Refresh ===
+# Normalizes file ownership, enables and starts the systemd user daemon, and refreshes desktop entries.
 find "/usr/share/${APP_NAME}" -type d -exec chmod 0755 {} +
 find "/usr/share/${APP_NAME}" -type f -exec chmod 0644 {} +
 [ -f "/usr/share/${APP_NAME}/uninstall.sh" ] && chmod 0755 "/usr/share/${APP_NAME}/uninstall.sh"

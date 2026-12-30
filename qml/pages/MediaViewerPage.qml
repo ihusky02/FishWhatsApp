@@ -1,3 +1,4 @@
+// MediaViewerPage.qml - Full-screen photo and video viewer with pull-down export to Sailfish OS gallery folders.
 import QtQuick 2.0
 import QtMultimedia 5.6
 import Sailfish.Silica 1.0
@@ -5,12 +6,16 @@ import Sailfish.Silica 1.0
 Page {
     id: viewerPage
 
+    // === Media Input Properties ===
+    // Receives the resolved file URL, relative daemon path, media type, and optional message caption.
     property string mediaUrl: ""
     property string mediaRelPath: ""
     property string mediaType: "image"
     property string caption: ""
     property string savedNotice: ""
 
+    // === Full-Screen Image/Video Stage & Save Action ===
+    // Renders the image or tap-to-pause video player along with the save-to-gallery pull-down menu.
     Rectangle {
         anchors.fill: parent
         color: "#000000"

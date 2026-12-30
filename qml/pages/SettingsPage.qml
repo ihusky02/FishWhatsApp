@@ -1,9 +1,12 @@
+// SettingsPage.qml - Account diagnostics, VoIP engine switch, manual sync, reconnect, and unlink controls.
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 
 Page {
     id: settingsPage
 
+    // === Settings Form & Account Actions ===
+    // Displays connection/client identity details, toggles the VoIP engine, and invokes sync/reconnect/logout APIs.
     property string infoNotice: ""
 
     SilicaFlickable {

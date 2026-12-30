@@ -1,5 +1,7 @@
 package main
 
+// api.go - Loopback HTTP/JSON and SSE server exposing WhatsApp, media, status, and VoIP controls to QML.
+
 import (
 	"encoding/json"
 	"fmt"
@@ -11,6 +13,8 @@ import (
 	"strings"
 )
 
+// === Server Initialization & JSON Helpers ===
+// Wires daemon dependencies into APIServer and provides common JSON encode/decode response helpers.
 type APIServer struct {
 	dataDir string
 	store   *AppStore
@@ -44,6 +48,8 @@ func decodeJSON(r *http.Request, dst any) error {
 	return json.NewDecoder(r.Body).Decode(dst)
 }
 
+// === HTTP Route Registration ===
+// Registers REST endpoints for health, pairing, chats, messages, statuses, VoIP calls, and static media.
 func (a *APIServer) Routes() http.Handler {
 	mux := http.NewServeMux()
 
@@ -572,6 +578,8 @@ func (a *APIServer) Routes() http.Handler {
 	return mux
 }
 
+// === Sandboxed Media Serving & SSE Event Stream ===
+// Confines media/avatar file reads with os.Root and streams live daemon events over Server-Sent Events.
 func serveRootFile(w http.ResponseWriter, r *http.Request, dir, rawName string) {
 	if rawName == "" || strings.ContainsAny(rawName, "/\\") || rawName == "." || rawName == ".." {
 		http.Error(w, "invalid file name", http.StatusBadRequest)

@@ -1,5 +1,7 @@
 package main
 
+// store.go - SQLite persistence layer for FishWhatsApp chats, messages, contacts, statuses, call logs, and settings.
+
 import (
 	"database/sql"
 	"encoding/json"
@@ -13,6 +15,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// === Domain Models & Store Struct ===
+// Defines JSON-serializable entities for chats, messages, reactions, contacts, statuses, and call logs.
 type Chat struct {
 	JID           string `json:"jid"`
 	Name          string `json:"name"`
@@ -107,6 +111,8 @@ type AppStore struct {
 	mu sync.RWMutex
 }
 
+// === Database Initialization & Schema Migrations ===
+// Opens the WAL-mode SQLite database, applies initial table definitions, and runs idempotent column migrations.
 func OpenAppStore(dbPath string) (*AppStore, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, err
@@ -241,6 +247,8 @@ CREATE TABLE IF NOT EXISTS settings (
 	return nil
 }
 
+// === Key-Value Settings & Name/Phone Formatting ===
+// Reads/writes daemon settings and formats phone numbers while detecting placeholder JID/LID names.
 func (s *AppStore) GetSetting(key, def string) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -302,6 +310,8 @@ func isFakeJIDName(jid, name string) bool {
 	return false
 }
 
+// === Bulk Contact Sync & Display Name Resolution ===
+// Applies synced contacts in a single transaction, resolves best display names, and queries the contact list.
 // BulkApplyContactsAndNames upserts contacts and refreshes 1:1 chat/message/call names & phones in one fast transaction.
 func (s *AppStore) BulkApplyContactsAndNames(contacts []Contact, jidDisplayNames map[string]string, jidPhones map[string]string) error {
 	s.mu.Lock()
@@ -618,6 +628,8 @@ func (s *AppStore) ListContacts(query string) ([]Contact, error) {
 	return out, nil
 }
 
+// === Chat Thread Persistence & Unread Counters ===
+// Upserts conversation rows, manages archive/pin/mute flags, and aggregates total unread counts.
 func (s *AppStore) UpsertChat(c Chat) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -771,6 +783,8 @@ func (s *AppStore) TotalUnread() int {
 	return total
 }
 
+// === Message History, Search & Mutation Queries ===
+// Persists messages, generates thread previews, handles edits/deletions/acks/reactions, and searches history.
 func (s *AppStore) UpsertMessage(m Message, incrementUnread bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1093,6 +1107,8 @@ func (s *AppStore) MarkIncomingReadLocally(chatJID string) {
 	_, _ = s.db.Exec(`UPDATE chats SET unread_count = 0 WHERE jid = ?`, chatJID)
 }
 
+// === Statuses & VoIP Call Log Persistence ===
+// Stores 24-hour WhatsApp statuses with viewed tracking and records incoming/outgoing VoIP call history.
 func (s *AppStore) UpsertStatus(st StatusItem) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

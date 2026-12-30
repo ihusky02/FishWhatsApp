@@ -1,5 +1,7 @@
 package main
 
+// locale.go - Sailfish OS locale detection and bilingual daemon string lookup for previews and notifications.
+
 import (
 	"bufio"
 	"os"
@@ -7,6 +9,8 @@ import (
 	"strings"
 )
 
+// === Locale Parsing & Configuration Reading ===
+// Normalizes POSIX/BCP-47 locale strings and reads fallback settings from user or system locale.conf files.
 var defaultCountryForLang = map[string]string{
 	"pl": "PL",
 	"en": "US",
@@ -127,6 +131,8 @@ func detectRawLocaleFrom(getenv func(string) string, confPaths []string) string 
 	return "en_US.UTF-8"
 }
 
+// === System Locale Detection ===
+// Resolves the active 2-letter language, country code, and BCP-47 tag for WhatsApp client identity and UI text.
 // DetectSystemLocale detects the active Sailfish OS system language and region.
 func DetectSystemLocale() (lang string, country string, bcp47 string) {
 	var confs []string
@@ -139,6 +145,8 @@ func DetectSystemLocale() (lang string, country string, bcp47 string) {
 	return lang, country, lang + "-" + country
 }
 
+// === Daemon Notification & Preview Translations ===
+// Supplies English and Polish fallback labels for message previews, call notifications, and session alerts.
 var daemonStrings = map[string]map[string]string{
 	"en": {
 		"msg_deleted":         "Message deleted",
