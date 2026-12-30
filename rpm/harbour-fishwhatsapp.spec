@@ -4,7 +4,7 @@
 
 Name:       harbour-fishwhatsapp
 Summary:    Native Sailfish OS WhatsApp client with VoIP audio & video calling
-Version:    %{?_pkg_version:%{_pkg_version}}%{!?_pkg_version:0.1.5}
+Version:    %{?_pkg_version:%{_pkg_version}}%{!?_pkg_version:0.1.6}
 Release:    1
 License:    MIT
 URL:        https://github.com/ihusky02/FishWhatsApp
@@ -66,6 +66,7 @@ for u in defaultuser nemo; do
         su - "$u" -c "XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/dbus/user_bus_socket systemctl --user stop harbour-fishwhatsappd.service" >/dev/null 2>&1 || true
     fi
 done
+pkill -f "[s]ailfish-qml harbour-fishwhatsapp" >/dev/null 2>&1 || true
 pkill -x harbour-fishwhatsappd >/dev/null 2>&1 || true
 
 %post
@@ -93,7 +94,8 @@ if [ "$1" -eq 0 ]; then
             su - "$u" -c "XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/dbus/user_bus_socket systemctl --user disable --now harbour-fishwhatsappd.service" >/dev/null 2>&1 || true
         fi
     done
-    pkill -x harbour-fishwhatsappd >/dev/null 2>&1 || true
+    pkill -f "[s]ailfish-qml harbour-fishwhatsapp" >/dev/null 2>&1 || true
+pkill -x harbour-fishwhatsappd >/dev/null 2>&1 || true
 fi
 
 %postun

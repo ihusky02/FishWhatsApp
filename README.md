@@ -10,7 +10,7 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ## What's New
 
-### Latest Improvements — Light Ambience Contrast, Brighter Composer & Cleaner Updates
+### `v0.1.6` — Light Ambience Contrast, Brighter Composer & Cleaner Updates
 
 - **Light Ambience (Snow White / Airy) & Dark Ambience Contrast:** Updated the conversation screen, message composer bar, text input field, and adjacent attachment/microphone/send buttons to adapt cleanly to Sailfish OS light (`Theme.DarkOnLight`) and dark ambiences with crisp, readable icons and text.
 - **Consistent Contrast Across Chat, VoIP & Status Screens:** Added explicit icon and label contrast on chat headers, dark message bubbles (quotes, voice note controls, reactions), VoIP call buttons (including active mute state), and status background swatches.
