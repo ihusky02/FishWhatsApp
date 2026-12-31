@@ -10,6 +10,11 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ## What's New
 
+### `v0.1.8` — Duplicate Conversation Deduplication & Full Local Data Reset
+
+- **Automatic LID / Phone-Number Conversation Deduplication:** Canonicalizes 1:1 WhatsApp JIDs (`@lid`, legacy `@c.us`, and `:device` suffixes) to a single canonical `@s.whatsapp.net` thread across history sync, incoming/outgoing messages, receipts, typing indicators, and avatars, and automatically merges any pre-existing duplicate conversations in `app.db` without losing messages, media, or contact names.
+- **Clean Logout & In-App Full Data Reset:** Logging out now cleanly clears local chats, messages, contacts, media, avatars, and cached WhatsApp session/LID tables instead of leaving stale threads behind. Added a dedicated **Clear all local data & reset** button (with Sailfish OS `RemorsePopup` confirmation) in **Settings** (`POST /api/reset`) so users can start completely fresh without touching the terminal.
+
 ### `v0.1.7` — Stability Improvements & Bug Fixes
 
 - **General stability improvements and fixes for reported issues:** Improved background daemon startup reliability across Sailfish OS user environments (`defaultuser` and `nemo`), added automatic daemon recovery when generating a QR code or pairing code, and surfaced clearer diagnostic feedback when the daemon fails to start.

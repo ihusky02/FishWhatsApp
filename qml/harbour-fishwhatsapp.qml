@@ -10,7 +10,7 @@ import "cover"
 ApplicationWindow {
     id: appWindow
 
-    property string appVersion: "0.1.7"
+    property string appVersion: "0.1.8"
     property string uiLang: Helpers.normalizeLang(Qt.locale().name)
     property string clientLocale: uiLang === "pl" ? "pl-PL" : "en-US"
     property string daemonUrl: "http://127.0.0.1:18745"
