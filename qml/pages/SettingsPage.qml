@@ -9,6 +9,10 @@ Page {
     // Displays connection/client identity details, toggles the VoIP engine, and invokes sync/reconnect/logout APIs.
     property string infoNotice: ""
 
+    RemorsePopup {
+        id: resetRemorse
+    }
+
     SilicaFlickable {
         anchors.fill: parent
         contentHeight: col.height + Theme.paddingLarge * 2
@@ -109,6 +113,28 @@ Page {
                     appWindow.apiCall("logout", [], function() {
                         infoNotice = appWindow.tr("logged_out_notice")
                         pageStack.push(Qt.resolvedUrl("PairingPage.qml"))
+                    })
+                }
+            }
+
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: appWindow.tr("clear_all_data_reset")
+                onClicked: {
+                    resetRemorse.execute(appWindow.tr("clearing_all_data_remorse"), function() {
+                        appWindow.apiCall("reset_all_data", [], function(res) {
+                            if (res && res.ok) {
+                                infoNotice = appWindow.tr("data_cleared_notice")
+                                appWindow.chatsChanged()
+                                appWindow.statusesChanged()
+                                appWindow.callLogsChanged()
+                                if (pageStack.currentPage && pageStack.currentPage.objectName !== "PairingPage") {
+                                    pageStack.push(Qt.resolvedUrl("PairingPage.qml"))
+                                }
+                            } else {
+                                infoNotice = (res && res.error) ? res.error : appWindow.tr("error_generic")
+                            }
+                        })
                     })
                 }
             }

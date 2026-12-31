@@ -341,6 +341,10 @@ def logout():
     return _request("POST", "/api/logout", {}, timeout=15)
 
 
+def reset_all_data():
+    return _request("POST", "/api/reset", {}, timeout=20)
+
+
 def set_app_active(active):
     return _request("POST", "/api/presence", {"active": bool(active)}, timeout=5)
 

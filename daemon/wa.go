@@ -222,6 +222,10 @@ func (m *WAManager) State() ConnectionState {
 		selfName = m.cli.Store.PushName
 	}
 	_, _, bcp47 := DetectSystemLocale()
+	voipEnabled := false
+	if m.voip != nil {
+		voipEnabled = m.voip.IsEnabled()
+	}
 	return ConnectionState{
 		Paired:       paired,
 		Connected:    m.connected,
@@ -232,7 +236,7 @@ func (m *WAManager) State() ConnectionState {
 		StatusText:   m.statusText,
 		TotalUnread:  m.store.TotalUnread(),
 		LastError:    m.lastError,
-		VoIPEnabled:  m.voip.IsEnabled(),
+		VoIPEnabled:  voipEnabled,
 		AppActive:    m.appActive,
 		ClientLocale: bcp47,
 	}
@@ -380,28 +384,115 @@ func (m *WAManager) QRImagePNG() ([]byte, error) {
 }
 
 func (m *WAManager) Logout(ctx context.Context) error {
-	if m.cli == nil {
-		return nil
+	return m.wipeLocalSessionAndData(ctx, false)
+}
+
+func (m *WAManager) ResetAllData(ctx context.Context) error {
+	return m.wipeLocalSessionAndData(ctx, true)
+}
+
+func clearDirContents(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
 	}
-	if m.cli.Store.ID != nil {
-		if err := m.cli.Logout(ctx); err != nil {
-			log.Printf("[wa] logout warning: %v", err)
-			_ = m.cli.Store.Delete(ctx)
+	for _, entry := range entries {
+		_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+	}
+}
+
+func (m *WAManager) wipeLocalSessionAndData(ctx context.Context, clearSettings bool) error {
+	if m.voip != nil && m.voip.Snapshot().Active {
+		_ = m.voip.Hangup()
+	}
+
+	if m.cli != nil {
+		if m.cli.Store != nil && m.cli.Store.ID != nil {
+			logoutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := m.cli.Logout(logoutCtx)
+			cancel()
+			if err != nil {
+				log.Printf("[wa] logout warning: %v", err)
+				_ = m.cli.Store.Delete(ctx)
+			}
+		}
+		m.cli.Disconnect()
+	}
+
+	// Purge all residual whatsmeow session, LID map, and privacy token tables and rebuild container cache.
+	if m.sqlDB != nil {
+		for _, stmt := range []string{
+			`DELETE FROM whatsmeow_device`,
+			`DELETE FROM whatsmeow_lid_map`,
+			`DELETE FROM whatsmeow_privacy_tokens`,
+			`PRAGMA wal_checkpoint(TRUNCATE)`,
+		} {
+			_, _ = m.sqlDB.Exec(stmt)
+		}
+		m.container = sqlstore.NewWithDB(m.sqlDB, "sqlite3", newStdWaLogger("WA", 2))
+	}
+
+	if m.store != nil {
+		if err := m.store.ClearUserData(clearSettings); err != nil {
+			log.Printf("[wa] clear app store warning: %v", err)
 		}
 	}
-	m.cli.Disconnect()
+
+	if m.dataDir != "" {
+		clearDirContents(filepath.Join(m.dataDir, "media"))
+		clearDirContents(filepath.Join(m.dataDir, "avatars"))
+		clearDirContents(filepath.Join(m.dataDir, "tmp"))
+	}
+
 	m.mu.Lock()
 	m.connected = false
 	m.qrCode = ""
 	m.pairingCode = ""
 	m.statusText = "logged_out"
+	m.lastError = ""
+	m.typingMap = make(map[string]map[string]string)
+	m.presenceMap = make(map[string]map[string]any)
+	m.lastTypingOut = make(map[string]time.Time)
+	m.lidToPN = make(map[string]string)
+	m.pnToLID = make(map[string]string)
+	m.lastGroupSync = time.Time{}
 	m.mu.Unlock()
-	m.emitState()
+
+	m.avatarFetch.Range(func(k, _ any) bool {
+		m.avatarFetch.Delete(k)
+		return true
+	})
+	if m.avatarQueue != nil {
+	drainAvatars:
+		for {
+			select {
+			case <-m.avatarQueue:
+			default:
+				break drainAvatars
+			}
+		}
+	}
+
+	if clearSettings && m.voip != nil {
+		m.voip.SetEnabled(true)
+	}
 
 	// Reinitialize fresh device store for immediate re-pairing
-	dev, err := m.container.GetFirstDevice(ctx)
-	if err == nil && dev != nil {
-		m.cli.Store = dev
+	if m.cli != nil && m.container != nil {
+		dev, err := m.container.GetFirstDevice(ctx)
+		if err == nil && dev != nil {
+			m.cli.Store = dev
+		}
+	}
+
+	if m.hub != nil {
+		m.hub.Publish("chat_updated", map[string]any{"reset": true})
+		m.hub.Publish("status_updated", map[string]any{"reset": true})
+		m.hub.Publish("call_log_updated", map[string]any{"reset": true})
+	}
+	m.emitState()
+
+	if m.cli != nil && m.cli.Store != nil && m.cli.Store.ID == nil && m.rootCtx != nil {
 		go m.StartQRLogin(m.rootCtx)
 	}
 	return nil
@@ -494,7 +585,7 @@ func (m *WAManager) handleEvent(raw any) {
 		m.emitState()
 
 	case *events.PushName:
-		jid := evt.JID.ToNonAD().String()
+		jid := m.canonicalizeParsedJID(evt.JID).String()
 		_ = m.store.UpsertContact(Contact{
 			JID:      jid,
 			Phone:    m.phoneDigitsForJID(evt.JID),
@@ -503,7 +594,7 @@ func (m *WAManager) handleEvent(raw any) {
 		go m.RefreshContactNamesFromLocalDB()
 
 	case *events.Contact:
-		jid := evt.JID.ToNonAD().String()
+		jid := m.canonicalizeParsedJID(evt.JID).String()
 		if evt.Action != nil {
 			_ = m.store.UpsertContact(Contact{
 				JID:      jid,
@@ -549,7 +640,7 @@ func (m *WAManager) handleEvent(raw any) {
 		m.handleChatPresence(evt)
 
 	case *events.Presence:
-		jid := evt.From.ToNonAD().String()
+		jid := m.canonicalizeParsedJID(evt.From).String()
 		p := map[string]any{
 			"jid":       jid,
 			"online":    !evt.Unavailable,
@@ -563,7 +654,124 @@ func (m *WAManager) handleEvent(raw any) {
 }
 
 // === Contact Name Resolution, LID Mapping & Group Sync ===
-// Maps WhatsApp LIDs to phone numbers from local SQLite and rate-limits group title queries.
+// Maps WhatsApp LIDs to phone numbers from local SQLite, canonicalizes JIDs, and rate-limits group title queries.
+func (m *WAManager) recordLIDPair(lidRaw, pnRaw string, persist bool) bool {
+	lid := strings.TrimSpace(lidRaw)
+	if at := strings.IndexByte(lid, '@'); at >= 0 {
+		lid = lid[:at]
+	}
+	if colon := strings.IndexByte(lid, ':'); colon >= 0 {
+		lid = lid[:colon]
+	}
+	pn := cleanPhoneDigits(strings.Split(strings.Split(strings.TrimSpace(pnRaw), "@")[0], ":")[0])
+	if lid == "" || len(pn) < 7 || len(pn) > 15 || lid == pn {
+		return false
+	}
+
+	m.mu.Lock()
+	existing := m.lidToPN[lid]
+	m.lidToPN[lid] = pn
+	m.pnToLID[pn] = lid
+	m.mu.Unlock()
+
+	if existing == pn {
+		return false
+	}
+	if persist && m.cli != nil && m.cli.Store != nil && m.cli.Store.LIDs != nil && m.rootCtx != nil {
+		_ = m.cli.Store.LIDs.PutLIDMapping(
+			m.rootCtx,
+			types.NewJID(lid, types.HiddenUserServer),
+			types.NewJID(pn, types.DefaultUserServer),
+		)
+	}
+	return true
+}
+
+func (m *WAManager) recordMessageSourceLID(src types.MessageSource) {
+	learned := make(map[string]string)
+	addPair := func(lidJID, pnJID types.JID) {
+		if lidJID.Server != types.HiddenUserServer {
+			return
+		}
+		if pnJID.Server != types.DefaultUserServer && pnJID.Server != types.LegacyUserServer {
+			return
+		}
+		if m.recordLIDPair(lidJID.User, pnJID.User, true) {
+			if digits := cleanPhoneDigits(pnJID.User); digits != "" {
+				learned[lidJID.ToNonAD().String()] = digits + "@s.whatsapp.net"
+			}
+		}
+	}
+
+	if !src.IsGroup {
+		if src.Chat.Server == types.HiddenUserServer {
+			if !src.IsFromMe {
+				addPair(src.Chat, src.SenderAlt)
+			} else {
+				addPair(src.Chat, src.RecipientAlt)
+			}
+		} else if src.Chat.Server == types.DefaultUserServer || src.Chat.Server == types.LegacyUserServer {
+			if !src.IsFromMe {
+				addPair(src.SenderAlt, src.Chat)
+			} else {
+				addPair(src.RecipientAlt, src.Chat)
+			}
+		}
+	}
+	addPair(src.Sender, src.SenderAlt)
+	addPair(src.SenderAlt, src.Sender)
+
+	if len(learned) > 0 && m.store != nil {
+		if merged, err := m.store.MergeDuplicateChats(learned); err == nil && merged > 0 {
+			log.Printf("[wa] merged %d duplicate conversation(s) after learning LID mapping", merged)
+			if m.hub != nil {
+				m.hub.Publish("chat_updated", map[string]any{"deduplicated": true})
+			}
+		}
+	}
+}
+
+func (m *WAManager) canonicalizeParsedJID(jid types.JID) types.JID {
+	if jid.IsEmpty() {
+		return jid
+	}
+	jid = jid.ToNonAD()
+	if jid.Server == types.LegacyUserServer {
+		jid.Server = types.DefaultUserServer
+	}
+	if jid.Server == types.HiddenUserServer {
+		m.mu.RLock()
+		pn := m.lidToPN[jid.User]
+		m.mu.RUnlock()
+		if pn == "" && m.cli != nil && m.cli.Store != nil && m.cli.Store.LIDs != nil && m.rootCtx != nil {
+			if resolved, err := m.cli.Store.LIDs.GetPNForLID(m.rootCtx, jid); err == nil && !resolved.IsEmpty() && resolved.User != "" {
+				pn = cleanPhoneDigits(resolved.User)
+				if pn != "" {
+					m.mu.Lock()
+					m.lidToPN[jid.User] = pn
+					m.pnToLID[pn] = jid.User
+					m.mu.Unlock()
+				}
+			}
+		}
+		if digits := cleanPhoneDigits(pn); len(digits) >= 7 && len(digits) <= 15 {
+			return types.NewJID(digits, types.DefaultUserServer)
+		}
+	}
+	return jid
+}
+
+func (m *WAManager) CanonicalChatJID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if jid, err := types.ParseJID(s); err == nil && !jid.IsEmpty() {
+		return m.canonicalizeParsedJID(jid).String()
+	}
+	return NormalizeLegacyJID(s)
+}
+
 func (m *WAManager) phoneDigitsForJID(jid types.JID) string {
 	switch jid.Server {
 	case types.DefaultUserServer, types.LegacyUserServer:
@@ -742,6 +950,19 @@ func (m *WAManager) RefreshContactNamesFromLocalDB() {
 		}
 	}
 
+	// Merge any existing duplicate @lid / @c.us / device-suffixed conversations into canonical @s.whatsapp.net threads
+	aliases := make(map[string]string, len(lidToPN))
+	for lid, pn := range lidToPN {
+		if cleanPN := cleanPhoneDigits(pn); len(cleanPN) >= 7 && len(cleanPN) <= 15 {
+			aliases[lid+"@lid"] = cleanPN + "@s.whatsapp.net"
+		}
+	}
+	if merged, err := m.store.MergeDuplicateChats(aliases); err != nil {
+		log.Printf("[wa] merge duplicate chats failed: %v", err)
+	} else if merged > 0 {
+		log.Printf("[wa] merged %d duplicate conversation(s) into canonical JIDs", merged)
+	}
+
 	if err := m.store.BulkApplyContactsAndNames(contacts, displayNames, jidPhones); err != nil {
 		log.Printf("[wa] bulk contact name refresh failed: %v", err)
 		return
@@ -831,31 +1052,76 @@ func (m *WAManager) handleHistorySync(evt *events.HistorySync) {
 	if evt == nil || evt.Data == nil {
 		return
 	}
+	// 1) Ingest LID<->PN mappings first so all subsequent conversations resolve to one canonical JID.
+	for _, mapping := range evt.Data.GetPhoneNumberToLidMappings() {
+		if mapping == nil {
+			continue
+		}
+		m.recordLIDPair(mapping.GetLidJID(), mapping.GetPnJID(), false)
+	}
+
+	extraAliases := make(map[string]string)
+	for _, conv := range evt.Data.GetConversations() {
+		if conv == nil {
+			continue
+		}
+		id := strings.TrimSpace(conv.GetID())
+		pnJID := strings.TrimSpace(conv.GetPnJID())
+		lidJID := strings.TrimSpace(conv.GetLidJID())
+		if lidJID != "" && pnJID != "" {
+			m.recordLIDPair(lidJID, pnJID, false)
+		} else if strings.HasSuffix(id, "@lid") && pnJID != "" {
+			m.recordLIDPair(id, pnJID, false)
+		} else if (strings.HasSuffix(id, "@s.whatsapp.net") || strings.HasSuffix(id, "@c.us")) && lidJID != "" {
+			m.recordLIDPair(lidJID, id, false)
+		}
+		if oldJID, newJID := strings.TrimSpace(conv.GetOldJID()), strings.TrimSpace(conv.GetNewJID()); oldJID != "" && newJID != "" && oldJID != newJID {
+			extraAliases[oldJID] = m.CanonicalChatJID(newJID)
+		}
+	}
+
 	for _, pn := range evt.Data.GetPushnames() {
 		if jid, err := types.ParseJID(pn.GetID()); err == nil {
+			canon := m.canonicalizeParsedJID(jid)
 			_ = m.store.UpsertContact(Contact{
-				JID:      jid.ToNonAD().String(),
-				Phone:    m.phoneDigitsForJID(jid),
+				JID:      canon.String(),
+				Phone:    m.phoneDigitsForJID(canon),
 				PushName: pn.GetPushname(),
 			})
 		}
 	}
+
 	for _, conv := range evt.Data.GetConversations() {
-		jid, err := types.ParseJID(conv.GetID())
+		if conv == nil {
+			continue
+		}
+		rawTarget := strings.TrimSpace(conv.GetNewJID())
+		if rawTarget == "" {
+			rawTarget = strings.TrimSpace(conv.GetPnJID())
+		}
+		if rawTarget == "" {
+			rawTarget = strings.TrimSpace(conv.GetID())
+		}
+		jid, err := types.ParseJID(rawTarget)
 		if err != nil {
 			continue
 		}
-		chatJID := jid.ToNonAD().String()
+		canonJID := m.canonicalizeParsedJID(jid)
+		chatJID := canonJID.String()
 		if chatJID == "status@broadcast" {
 			continue
 		}
-		isGroup := jid.Server == types.GroupServer
+		// Skip empty PNH duplicate LID shadow threads (messages, if any, are still merged into canonical chatJID)
+		if conv.GetPnhDuplicateLidThread() && len(conv.GetMessages()) == 0 {
+			continue
+		}
+		isGroup := canonJID.Server == types.GroupServer
 		name := conv.GetName()
 		if name == "" {
 			name = conv.GetDisplayName()
 		}
 		if name == "" {
-			name = m.store.ResolveDisplayName(chatJID)
+			name = m.resolveNameWithLID(chatJID)
 		}
 		_ = m.store.UpsertChat(Chat{
 			JID:         chatJID,
@@ -874,6 +1140,9 @@ func (m *WAManager) handleHistorySync(evt *events.HistorySync) {
 			m.processWebMessage(chatJID, wm)
 		}
 	}
+	if len(extraAliases) > 0 {
+		_, _ = m.store.MergeDuplicateChats(extraAliases)
+	}
 	m.RefreshContactNamesFromLocalDB()
 	m.hub.Publish("chat_updated", map[string]any{"history_sync": true})
 	m.emitState()
@@ -889,10 +1158,10 @@ func (m *WAManager) processWebMessage(chatJID string, wm *waWeb.WebMessageInfo) 
 	senderJID := chatJID
 	if p := key.GetParticipant(); p != "" {
 		if pj, err := types.ParseJID(p); err == nil {
-			senderJID = pj.ToNonAD().String()
+			senderJID = m.canonicalizeParsedJID(pj).String()
 		}
 	}
-	if fromMe && m.cli.Store.ID != nil {
+	if fromMe && m.cli != nil && m.cli.Store != nil && m.cli.Store.ID != nil {
 		senderJID = m.cli.Store.ID.ToNonAD().String()
 	}
 	ts := int64(wm.GetMessageTimestamp())
@@ -907,13 +1176,17 @@ func (m *WAManager) processWebMessage(chatJID string, wm *waWeb.WebMessageInfo) 
 }
 
 func (m *WAManager) handleIncomingMessage(evt *events.Message) {
-	chatJID := evt.Info.Chat.ToNonAD().String()
-	senderJID := evt.Info.Sender.ToNonAD().String()
+	m.recordMessageSourceLID(evt.Info.MessageSource)
+
+	canonChat := m.canonicalizeParsedJID(evt.Info.Chat)
+	canonSender := m.canonicalizeParsedJID(evt.Info.Sender)
+	chatJID := canonChat.String()
+	senderJID := canonSender.String()
 	pushName := evt.Info.PushName
 	if pushName != "" && !evt.Info.IsFromMe {
 		_ = m.store.UpsertContact(Contact{
 			JID:      senderJID,
-			Phone:    m.phoneDigitsForJID(evt.Info.Sender),
+			Phone:    m.phoneDigitsForJID(canonSender),
 			PushName: pushName,
 		})
 	}
@@ -969,7 +1242,7 @@ func (m *WAManager) handleIncomingMessage(evt *events.Message) {
 }
 
 func (m *WAManager) handleIncomingStatus(evt *events.Message) {
-	senderJID := evt.Info.Sender.ToNonAD().String()
+	senderJID := m.canonicalizeParsedJID(evt.Info.Sender).String()
 	senderName := m.store.ResolveDisplayName(senderJID)
 	if senderName == senderJID && evt.Info.PushName != "" {
 		senderName = evt.Info.PushName
@@ -1324,7 +1597,8 @@ func extractPlainText(raw *waE2E.Message) string {
 }
 
 func (m *WAManager) handleReceipt(evt *events.Receipt) {
-	chatJID := evt.Chat.ToNonAD().String()
+	m.recordMessageSourceLID(evt.MessageSource)
+	chatJID := m.canonicalizeParsedJID(evt.Chat).String()
 	ack := 0
 	switch evt.Type {
 	case types.ReceiptTypeDelivered, types.ReceiptTypeSender:
@@ -1341,8 +1615,9 @@ func (m *WAManager) handleReceipt(evt *events.Receipt) {
 }
 
 func (m *WAManager) handleChatPresence(evt *events.ChatPresence) {
-	chatJID := evt.Chat.ToNonAD().String()
-	senderJID := evt.Sender.ToNonAD().String()
+	m.recordMessageSourceLID(evt.MessageSource)
+	chatJID := m.canonicalizeParsedJID(evt.Chat).String()
+	senderJID := m.canonicalizeParsedJID(evt.Sender).String()
 	state := string(evt.State)
 	if evt.State == types.ChatPresenceComposing && evt.Media == types.ChatPresenceMediaAudio {
 		state = "recording"
@@ -1412,6 +1687,7 @@ func (m *WAManager) saveMediaFile(id, mimeType, origName string, data []byte) (s
 }
 
 func (m *WAManager) DownloadMessageMedia(ctx context.Context, chatJID, msgID string) (string, error) {
+	chatJID = m.CanonicalChatJID(chatJID)
 	msg, err := m.store.GetMessage(chatJID, msgID)
 	if err != nil {
 		return "", err
@@ -1478,6 +1754,7 @@ func (m *WAManager) DownloadMessageMedia(ctx context.Context, chatJID, msgID str
 }
 
 func (m *WAManager) QueueAvatar(jidStr string) {
+	jidStr = m.CanonicalChatJID(jidStr)
 	if jidStr == "" {
 		return
 	}
@@ -1591,12 +1868,13 @@ func (m *WAManager) SendText(ctx context.Context, target, text, quoteID string) 
 	if err != nil {
 		return nil, err
 	}
+	jid = m.canonicalizeParsedJID(jid)
 
 	var waMsg *waE2E.Message
 	var quoteSender, quoteText string
 
 	if quoteID != "" {
-		if qm, err := m.store.GetMessage(jid.ToNonAD().String(), quoteID); err == nil {
+		if qm, err := m.store.GetMessage(jid.String(), quoteID); err == nil {
 			quoteSender = qm.SenderName
 			quoteText = qm.Body
 			if quoteText == "" {
@@ -1653,13 +1931,14 @@ func (m *WAManager) EditMessage(ctx context.Context, chatJID, msgID, newText str
 	if err != nil {
 		return err
 	}
+	jid = m.canonicalizeParsedJID(jid)
 	editMsg := m.cli.BuildEdit(jid, msgID, &waE2E.Message{Conversation: proto.String(newText)})
 	if _, err := m.cli.SendMessage(ctx, jid, editMsg); err != nil {
 		return err
 	}
-	_ = m.store.UpdateMessageEdited(jid.ToNonAD().String(), msgID, newText)
-	m.hub.Publish("message_updated", map[string]any{"chat_jid": jid.ToNonAD().String(), "id": msgID, "body": newText, "edited": true})
-	m.hub.Publish("chat_updated", map[string]any{"jid": jid.ToNonAD().String()})
+	_ = m.store.UpdateMessageEdited(jid.String(), msgID, newText)
+	m.hub.Publish("message_updated", map[string]any{"chat_jid": jid.String(), "id": msgID, "body": newText, "edited": true})
+	m.hub.Publish("chat_updated", map[string]any{"jid": jid.String()})
 	return nil
 }
 
@@ -1668,13 +1947,14 @@ func (m *WAManager) RevokeMessage(ctx context.Context, chatJID, msgID string) er
 	if err != nil {
 		return err
 	}
+	jid = m.canonicalizeParsedJID(jid)
 	revokeMsg := m.cli.BuildRevoke(jid, types.EmptyJID, msgID)
 	if _, err := m.cli.SendMessage(ctx, jid, revokeMsg); err != nil {
 		return err
 	}
-	_ = m.store.MarkMessageDeleted(jid.ToNonAD().String(), msgID)
-	m.hub.Publish("message_updated", map[string]any{"chat_jid": jid.ToNonAD().String(), "id": msgID, "deleted": true})
-	m.hub.Publish("chat_updated", map[string]any{"jid": jid.ToNonAD().String()})
+	_ = m.store.MarkMessageDeleted(jid.String(), msgID)
+	m.hub.Publish("message_updated", map[string]any{"chat_jid": jid.String(), "id": msgID, "deleted": true})
+	m.hub.Publish("chat_updated", map[string]any{"jid": jid.String()})
 	return nil
 }
 
@@ -1683,7 +1963,8 @@ func (m *WAManager) SendReaction(ctx context.Context, chatJID, msgID, emoji stri
 	if err != nil {
 		return err
 	}
-	orig, err := m.store.GetMessage(jid.ToNonAD().String(), msgID)
+	jid = m.canonicalizeParsedJID(jid)
+	orig, err := m.store.GetMessage(jid.String(), msgID)
 	if err != nil {
 		return err
 	}
@@ -1699,8 +1980,8 @@ func (m *WAManager) SendReaction(ctx context.Context, chatJID, msgID, emoji stri
 	if m.cli.Store.ID != nil {
 		self = m.cli.Store.ID.ToNonAD().String()
 	}
-	reactions, _ := m.store.UpsertReaction(jid.ToNonAD().String(), msgID, self, emoji)
-	m.hub.Publish("message_updated", map[string]any{"chat_jid": jid.ToNonAD().String(), "id": msgID, "reactions": reactions})
+	reactions, _ := m.store.UpsertReaction(jid.String(), msgID, self, emoji)
+	m.hub.Publish("message_updated", map[string]any{"chat_jid": jid.String(), "id": msgID, "reactions": reactions})
 	return nil
 }
 
@@ -1712,6 +1993,7 @@ func (m *WAManager) SendMedia(ctx context.Context, target, filePath, mediaKind, 
 	if err != nil {
 		return nil, err
 	}
+	jid = m.canonicalizeParsedJID(jid)
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, err
@@ -1951,6 +2233,7 @@ func (m *WAManager) SendStatus(ctx context.Context, text, filePath, bgColor stri
 // === Read Receipts, Typing Indicators, Presence & Group Info ===
 // Sends throttled read/typing signals, subscribes to contact presence, creates groups, and fetches group details.
 func (m *WAManager) MarkChatRead(ctx context.Context, chatJID string) error {
+	chatJID = m.CanonicalChatJID(chatJID)
 	ids, _ := m.store.UnreadIncomingMessageIDs(chatJID)
 	m.store.MarkIncomingReadLocally(chatJID)
 	if m.notifier != nil {
@@ -1986,7 +2269,8 @@ func (m *WAManager) SendTyping(ctx context.Context, chatJID, state string) error
 	if err != nil {
 		return err
 	}
-	norm := jid.ToNonAD().String()
+	jid = m.canonicalizeParsedJID(jid)
+	norm := jid.String()
 	// Hard server-friendly throttle: never send composing/recording more than once per 12s per chat
 	if state == "composing" || state == "recording" {
 		m.mu.Lock()
@@ -2015,6 +2299,7 @@ func (m *WAManager) SendTyping(ctx context.Context, chatJID, state string) error
 }
 
 func (m *WAManager) SubscribePresence(ctx context.Context, jidStr string) {
+	jidStr = m.CanonicalChatJID(jidStr)
 	if !m.cli.IsConnected() || strings.HasSuffix(jidStr, "@g.us") {
 		return
 	}
@@ -2024,6 +2309,7 @@ func (m *WAManager) SubscribePresence(ctx context.Context, jidStr string) {
 }
 
 func (m *WAManager) GetPresence(jidStr string) map[string]any {
+	jidStr = m.CanonicalChatJID(jidStr)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if p, ok := m.presenceMap[jidStr]; ok {
@@ -2061,6 +2347,7 @@ func (m *WAManager) CreateGroup(ctx context.Context, name string, participants [
 }
 
 func (m *WAManager) GetChatDetails(ctx context.Context, chatJID string) (map[string]any, error) {
+	chatJID = m.CanonicalChatJID(chatJID)
 	chat, _ := m.store.GetChat(chatJID)
 	out := map[string]any{
 		"jid":      chatJID,

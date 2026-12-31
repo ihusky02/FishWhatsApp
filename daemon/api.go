@@ -147,6 +147,13 @@ func (a *APIServer) Routes() http.Handler {
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
+	mux.HandleFunc("/api/reset", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.wa.ResetAllData(r.Context()); err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
 
 	// Chats & contacts
 	mux.HandleFunc("/api/chats", func(w http.ResponseWriter, r *http.Request) {
@@ -160,7 +167,7 @@ func (a *APIServer) Routes() http.Handler {
 		writeJSON(w, 200, map[string]any{"ok": true, "chats": chats, "total_unread": a.store.TotalUnread()})
 	})
 	mux.HandleFunc("/api/chat/info", func(w http.ResponseWriter, r *http.Request) {
-		jid := r.URL.Query().Get("jid")
+		jid := a.wa.CanonicalChatJID(r.URL.Query().Get("jid"))
 		go a.wa.SubscribePresence(a.wa.rootCtx, jid)
 		a.wa.QueueAvatar(jid)
 		info, err := a.wa.GetChatDetails(r.Context(), jid)
@@ -181,11 +188,12 @@ func (a *APIServer) Routes() http.Handler {
 			writeErr(w, 400, err)
 			return
 		}
-		if err := a.store.SetChatFlags(body.JID, body.Archived, body.Pinned, body.MutedUntil); err != nil {
+		jid := a.wa.CanonicalChatJID(body.JID)
+		if err := a.store.SetChatFlags(jid, body.Archived, body.Pinned, body.MutedUntil); err != nil {
 			writeErr(w, 500, err)
 			return
 		}
-		a.hub.Publish("chat_updated", map[string]any{"jid": body.JID})
+		a.hub.Publish("chat_updated", map[string]any{"jid": jid})
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("/api/chat/read", func(w http.ResponseWriter, r *http.Request) {
@@ -239,7 +247,7 @@ func (a *APIServer) Routes() http.Handler {
 
 	// Messages
 	mux.HandleFunc("/api/messages", func(w http.ResponseWriter, r *http.Request) {
-		jid := r.URL.Query().Get("jid")
+		jid := a.wa.CanonicalChatJID(r.URL.Query().Get("jid"))
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		beforeTS, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
 		msgs, err := a.store.ListMessages(jid, limit, beforeTS)

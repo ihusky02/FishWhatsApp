@@ -151,7 +151,10 @@ var STRINGS = {
         reconnect_requested: "Reconnect request sent",
         open_pairing_screen: "Open pairing screen (QR / Phone)",
         logout_unlink: "Log out & unlink device",
-        logged_out_notice: "Logged out — you can pair again",
+        logged_out_notice: "Logged out and cleared local data — you can pair again",
+        clear_all_data_reset: "Clear all local data & reset",
+        clearing_all_data_remorse: "Clearing all local chats, media and session",
+        data_cleared_notice: "All local data cleared — ready to pair fresh",
 
         // PairingPage
         refresh_qr: "Refresh QR code",
@@ -349,7 +352,10 @@ var STRINGS = {
         reconnect_requested: "Wysłano żądanie ponownego połączenia",
         open_pairing_screen: "Otwórz ekran parowania (QR / Numer)",
         logout_unlink: "Wyloguj i rozłącz urządzenie",
-        logged_out_notice: "Wylogowano — możesz sparować ponownie",
+        logged_out_notice: "Wylogowano i wyczyszczono dane lokalne — możesz sparować ponownie",
+        clear_all_data_reset: "Wyczyść wszystkie dane i zresetuj",
+        clearing_all_data_remorse: "Czyszczenie czatów, mediów i sesji lokalnej",
+        data_cleared_notice: "Wyczyszczono wszystkie dane lokalne — gotowe do ponownego parowania",
 
         refresh_qr: "Odśwież kod QR",
         connect_whatsapp: "Połącz WhatsApp",

@@ -81,6 +81,20 @@ class FishWhatsAppStabilityTests(unittest.TestCase):
             mock_ensure.assert_called_once()
             self.assertEqual(calls, [("POST", "/api/pair/qr"), ("POST", "/api/pair/qr")])
 
+    def test_reset_all_data_endpoint_and_settings_ui(self):
+        mod = _load_bridge()
+        with mock.patch.object(mod, "_request", return_value={"ok": True}) as mock_req:
+            res = mod.reset_all_data()
+            self.assertTrue(res["ok"])
+            mock_req.assert_called_once_with("POST", "/api/reset", {}, timeout=20)
+
+        settings_qml = (ROOT / "qml" / "pages" / "SettingsPage.qml").read_text(encoding="utf-8")
+        self.assertIn("reset_all_data", settings_qml)
+        self.assertIn("RemorsePopup", settings_qml)
+        i18n_js = (ROOT / "qml" / "i18n.js").read_text(encoding="utf-8")
+        self.assertIn("clear_all_data_reset", i18n_js)
+        self.assertIn("clearing_all_data_remorse", i18n_js)
+
 
 if __name__ == "__main__":
     unittest.main()

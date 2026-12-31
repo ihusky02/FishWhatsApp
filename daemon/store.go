@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -308,6 +309,337 @@ func isFakeJIDName(jid, name string) bool {
 		}
 	}
 	return false
+}
+
+func isPlaceholderChatName(jid, name string) bool {
+	if isFakeJIDName(jid, name) {
+		return true
+	}
+	switch strings.TrimSpace(name) {
+	case "Kontakt WhatsApp", "Grupa WhatsApp", "WhatsApp Contact", "WhatsApp Group":
+		return true
+	}
+	return false
+}
+
+func chatNameQuality(jid, name string) int {
+	n := strings.TrimSpace(name)
+	if n == "" || isPlaceholderChatName(jid, n) {
+		return 0
+	}
+	if strings.HasPrefix(n, "+") {
+		return 1
+	}
+	return 2
+}
+
+func pickBetterChatName(dstJID, dstName, srcJID, srcName string) string {
+	dq := chatNameQuality(dstJID, dstName)
+	sq := chatNameQuality(srcJID, srcName)
+	if sq > dq {
+		return srcName
+	}
+	if sq == dq && sq > 0 && len(strings.TrimSpace(srcName)) > len(strings.TrimSpace(dstName)) {
+		return srcName
+	}
+	if dstName != "" {
+		return dstName
+	}
+	return srcName
+}
+
+// NormalizeLegacyJID strips AD device suffixes (":N") and converts legacy "@c.us"
+// JIDs to standard "@s.whatsapp.net" JIDs while preserving group/LID/broadcast domains.
+func NormalizeLegacyJID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	at := strings.IndexByte(s, '@')
+	if at <= 0 {
+		return s
+	}
+	user := s[:at]
+	server := s[at+1:]
+	if colon := strings.IndexByte(user, ':'); colon >= 0 {
+		user = user[:colon]
+	}
+	if server == "c.us" {
+		server = "s.whatsapp.net"
+	}
+	if user == "" || server == "" {
+		return s
+	}
+	return user + "@" + server
+}
+
+// MergeDuplicateChats merges duplicate 1:1 conversation rows (e.g. @lid, @c.us, or
+// device-suffixed JIDs) into their canonical @s.whatsapp.net thread in one atomic transaction.
+func (s *AppStore) MergeDuplicateChats(aliases map[string]string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	mergeMap := make(map[string]string, len(aliases)+8)
+	for rawSrc, rawDst := range aliases {
+		src := strings.TrimSpace(rawSrc)
+		dst := NormalizeLegacyJID(rawDst)
+		if src == "" || dst == "" || src == dst {
+			continue
+		}
+		mergeMap[src] = dst
+		if normSrc := NormalizeLegacyJID(src); normSrc != "" && normSrc != dst {
+			mergeMap[normSrc] = dst
+		}
+	}
+
+	// Scan existing chats once to detect @c.us, :device suffixes, and @lid chats with known real phone numbers.
+	existingChats := make(map[string]bool)
+	rows, err := s.db.Query(`SELECT jid, COALESCE(phone,''), is_group FROM chats`)
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+		var jid, phone string
+		var isGroup int
+		if err := rows.Scan(&jid, &phone, &isGroup); err != nil || jid == "" {
+			continue
+		}
+		existingChats[jid] = true
+		if norm := NormalizeLegacyJID(jid); norm != "" && norm != jid {
+			if _, ok := mergeMap[jid]; !ok {
+				mergeMap[jid] = norm
+			}
+		}
+		if isGroup == 0 && strings.HasSuffix(jid, "@lid") {
+			if _, ok := mergeMap[jid]; !ok && phone != "" {
+				digits := cleanPhoneDigits(phone)
+				lidUser := strings.Split(strings.Split(jid, "@")[0], ":")[0]
+				if len(digits) >= 7 && len(digits) <= 15 && digits != lidUser {
+					mergeMap[jid] = digits + "@s.whatsapp.net"
+				}
+			}
+		}
+	}
+	rows.Close()
+
+	if len(mergeMap) == 0 {
+		return 0, nil
+	}
+
+	// Resolve transitive chains (e.g. a:1@lid -> a@lid -> 48...@s.whatsapp.net) safely.
+	for src, dst := range mergeMap {
+		cur := dst
+		for hop := 0; hop < 4; hop++ {
+			next, ok := mergeMap[cur]
+			if !ok || next == "" || next == cur || next == src {
+				break
+			}
+			cur = next
+		}
+		if cur == src {
+			delete(mergeMap, src)
+		} else {
+			mergeMap[src] = cur
+		}
+	}
+
+	// Keep only mappings that actually touch existing chats (fast O(chats) no-op when clean).
+	active := make(map[string]string)
+	for src, dst := range mergeMap {
+		if existingChats[src] {
+			active[src] = dst
+		}
+	}
+	if len(active) == 0 {
+		return 0, nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	loadChat := func(jid string) (*Chat, bool) {
+		var c Chat
+		var isGroup, fromMe, archived, pinned int
+		err := tx.QueryRow(`
+			SELECT jid, name, COALESCE(phone,''), is_group, last_msg_id, last_msg_text, last_msg_ts, last_msg_from_me,
+			       unread_count, archived, muted_until, pinned, avatar_path, updated_at
+			FROM chats WHERE jid = ?
+		`, jid).Scan(&c.JID, &c.Name, &c.Phone, &isGroup, &c.LastMsgID, &c.LastMsgText, &c.LastMsgTS, &fromMe,
+			&c.UnreadCount, &archived, &c.MutedUntil, &pinned, &c.AvatarPath, &c.UpdatedAt)
+		if err != nil {
+			return nil, false
+		}
+		c.IsGroup = isGroup != 0
+		c.LastMsgFromMe = fromMe != 0
+		c.Archived = archived != 0
+		c.Pinned = pinned != 0
+		return &c, true
+	}
+
+	keys := make([]string, 0, len(active))
+	for srcJID := range active {
+		keys = append(keys, srcJID)
+	}
+	sort.Strings(keys)
+
+	merged := 0
+	for _, srcJID := range keys {
+		dstJID := active[srcJID]
+		srcChat, hasSrc := loadChat(srcJID)
+		dstChat, hasDst := loadChat(dstJID)
+
+		if hasSrc {
+			var target Chat
+			if hasDst {
+				target = *dstChat
+				target.Name = pickBetterChatName(dstJID, dstChat.Name, srcJID, srcChat.Name)
+				if target.Phone == "" {
+					target.Phone = srcChat.Phone
+				}
+				if target.AvatarPath == "" {
+					target.AvatarPath = srcChat.AvatarPath
+				}
+				if srcChat.LastMsgTS > target.LastMsgTS || (srcChat.LastMsgTS == target.LastMsgTS && target.LastMsgText == "" && srcChat.LastMsgText != "") {
+					target.LastMsgID = srcChat.LastMsgID
+					target.LastMsgText = srcChat.LastMsgText
+					target.LastMsgTS = srcChat.LastMsgTS
+					target.LastMsgFromMe = srcChat.LastMsgFromMe
+				}
+				if srcChat.UnreadCount > target.UnreadCount {
+					target.UnreadCount = srcChat.UnreadCount
+				}
+				target.Pinned = target.Pinned || srcChat.Pinned
+				if srcChat.MutedUntil > target.MutedUntil {
+					target.MutedUntil = srcChat.MutedUntil
+				}
+				target.Archived = target.Archived && srcChat.Archived
+				if srcChat.UpdatedAt > target.UpdatedAt {
+					target.UpdatedAt = srcChat.UpdatedAt
+				}
+			} else {
+				target = *srcChat
+				target.JID = dstJID
+			}
+			if target.Phone == "" && strings.HasSuffix(dstJID, "@s.whatsapp.net") {
+				target.Phone = formatPhoneNumber(strings.Split(dstJID, "@")[0])
+			}
+			if _, err := tx.Exec(`
+				INSERT INTO chats (jid, name, phone, is_group, last_msg_id, last_msg_text, last_msg_ts, last_msg_from_me, unread_count, archived, muted_until, pinned, avatar_path, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(jid) DO UPDATE SET
+					name = excluded.name,
+					phone = excluded.phone,
+					is_group = excluded.is_group,
+					last_msg_id = excluded.last_msg_id,
+					last_msg_text = excluded.last_msg_text,
+					last_msg_ts = excluded.last_msg_ts,
+					last_msg_from_me = excluded.last_msg_from_me,
+					unread_count = excluded.unread_count,
+					archived = excluded.archived,
+					muted_until = excluded.muted_until,
+					pinned = excluded.pinned,
+					avatar_path = excluded.avatar_path,
+					updated_at = excluded.updated_at
+			`, target.JID, target.Name, target.Phone, boolToInt(target.IsGroup), target.LastMsgID, target.LastMsgText,
+				target.LastMsgTS, boolToInt(target.LastMsgFromMe), target.UnreadCount, boolToInt(target.Archived),
+				target.MutedUntil, boolToInt(target.Pinned), target.AvatarPath, target.UpdatedAt); err != nil {
+				return 0, err
+			}
+		}
+
+		// Move all messages from srcJID into dstJID without losing richer fields on duplicate IDs
+		if _, err := tx.Exec(`
+			INSERT INTO messages (
+				id, chat_jid, sender_jid, sender_name, from_me, timestamp, msg_type, body, caption,
+				media_path, media_mime, media_name, media_size, media_duration, media_downloaded,
+				quote_id, quote_sender, quote_text, reactions_json, edited, deleted, ack_status, raw_media_json
+			)
+			SELECT
+				id, ?, CASE WHEN sender_jid = ? THEN ? ELSE sender_jid END, sender_name, from_me, timestamp, msg_type, body, caption,
+				media_path, media_mime, media_name, media_size, media_duration, media_downloaded,
+				quote_id, quote_sender, quote_text, reactions_json, edited, deleted, ack_status, raw_media_json
+			FROM messages
+			WHERE chat_jid = ?
+			ON CONFLICT(chat_jid, id) DO UPDATE SET
+				body = CASE WHEN messages.body = '' AND excluded.body != '' THEN excluded.body ELSE messages.body END,
+				caption = CASE WHEN messages.caption = '' AND excluded.caption != '' THEN excluded.caption ELSE messages.caption END,
+				media_path = CASE WHEN messages.media_path = '' AND excluded.media_path != '' THEN excluded.media_path ELSE messages.media_path END,
+				media_downloaded = CASE WHEN excluded.media_downloaded != 0 THEN 1 ELSE messages.media_downloaded END,
+				edited = CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END,
+				deleted = CASE WHEN excluded.deleted != 0 THEN 1 ELSE messages.deleted END,
+				ack_status = CASE WHEN excluded.ack_status > messages.ack_status THEN excluded.ack_status ELSE messages.ack_status END,
+				raw_media_json = CASE WHEN messages.raw_media_json = '' AND excluded.raw_media_json != '' THEN excluded.raw_media_json ELSE messages.raw_media_json END
+		`, dstJID, srcJID, dstJID, srcJID); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM messages WHERE chat_jid = ?`, srcJID); err != nil {
+			return 0, err
+		}
+		_, _ = tx.Exec(`UPDATE messages SET sender_jid = ? WHERE sender_jid = ?`, dstJID, srcJID)
+		_, _ = tx.Exec(`UPDATE call_logs SET peer_jid = ? WHERE peer_jid = ?`, dstJID, srcJID)
+		_, _ = tx.Exec(`UPDATE statuses SET sender_jid = ? WHERE sender_jid = ?`, dstJID, srcJID)
+		_, _ = tx.Exec(`DELETE FROM chats WHERE jid = ?`, srcJID)
+
+		// Refresh destination chat preview from latest merged message if present
+		var lastMsg Message
+		var fromMeInt, deletedInt int
+		err = tx.QueryRow(`
+			SELECT id, from_me, timestamp, msg_type, body, caption, media_name, deleted
+			FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT 1
+		`, dstJID).Scan(&lastMsg.ID, &fromMeInt, &lastMsg.Timestamp, &lastMsg.MsgType, &lastMsg.Body, &lastMsg.Caption, &lastMsg.MediaName, &deletedInt)
+		if err == nil && lastMsg.ID != "" {
+			lastMsg.FromMe = fromMeInt != 0
+			lastMsg.Deleted = deletedInt != 0
+			preview := messagePreview(lastMsg)
+			_, _ = tx.Exec(`
+				UPDATE chats SET
+					last_msg_id = ?,
+					last_msg_text = ?,
+					last_msg_ts = CASE WHEN ? >= last_msg_ts THEN ? ELSE last_msg_ts END,
+					last_msg_from_me = ?
+				WHERE jid = ? AND (? >= last_msg_ts OR last_msg_text = '')
+			`, lastMsg.ID, preview, lastMsg.Timestamp, lastMsg.Timestamp, boolToInt(lastMsg.FromMe), dstJID, lastMsg.Timestamp)
+		}
+
+		merged++
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return merged, nil
+}
+
+// ClearUserData deletes all locally cached chats, messages, contacts, statuses, and call logs.
+// When clearSettings is true, daemon key-value settings are wiped as well.
+func (s *AppStore) ClearUserData(clearSettings bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	tables := []string{"messages", "chats", "contacts", "statuses", "call_logs"}
+	if clearSettings {
+		tables = append(tables, "settings")
+	}
+	for _, tbl := range tables {
+		if _, err := tx.Exec("DELETE FROM " + tbl); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	_, _ = s.db.Exec(`VACUUM`)
+	return nil
 }
 
 // === Bulk Contact Sync & Display Name Resolution ===
@@ -636,11 +968,17 @@ func (s *AppStore) UpsertChat(c Chat) error {
 	if c.UpdatedAt == 0 {
 		c.UpdatedAt = time.Now().Unix()
 	}
+	if isPlaceholderChatName(c.JID, c.Name) {
+		c.Name = ""
+	}
 	_, err := s.db.Exec(`
 		INSERT INTO chats (jid, name, is_group, last_msg_id, last_msg_text, last_msg_ts, last_msg_from_me, unread_count, archived, muted_until, pinned, avatar_path, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(jid) DO UPDATE SET
-			name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+			name = CASE
+				WHEN excluded.name != '' AND (chats.name = '' OR chats.name = chats.jid OR chats.name = 'Kontakt WhatsApp' OR chats.name = 'Grupa WhatsApp' OR chats.name LIKE '+%' OR excluded.name NOT LIKE '+%') THEN excluded.name
+				ELSE chats.name
+			END,
 			is_group = CASE WHEN excluded.is_group != 0 THEN excluded.is_group ELSE chats.is_group END,
 			last_msg_id = CASE WHEN excluded.last_msg_ts >= chats.last_msg_ts AND excluded.last_msg_id != '' THEN excluded.last_msg_id ELSE chats.last_msg_id END,
 			last_msg_text = CASE WHEN excluded.last_msg_ts >= chats.last_msg_ts AND excluded.last_msg_text != '' THEN excluded.last_msg_text ELSE chats.last_msg_text END,
