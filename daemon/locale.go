@@ -149,6 +149,7 @@ func DetectSystemLocale() (lang string, country string, bcp47 string) {
 // Supplies English and Polish fallback labels for message previews, call notifications, and session alerts.
 var daemonStrings = map[string]map[string]string{
 	"en": {
+		"you":                 "You",
 		"msg_deleted":         "Message deleted",
 		"preview_photo":       "📷 Photo",
 		"preview_video":       "🎥 Video",
@@ -162,6 +163,7 @@ var daemonStrings = map[string]map[string]string{
 		"stream_replaced":     "Session replaced — tap Reconnect if this was unexpected",
 	},
 	"pl": {
+		"you":                 "Ty",
 		"msg_deleted":         "Wiadomość usunięta",
 		"preview_photo":       "📷 Zdjęcie",
 		"preview_video":       "🎥 Wideo",

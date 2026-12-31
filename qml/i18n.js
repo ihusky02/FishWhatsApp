@@ -205,9 +205,15 @@ var STRINGS = {
 
         // SafeFilePickerPage
         pictures_dir: "Pictures (~/Pictures)",
+        videos_dir: "Videos (~/Videos)",
         downloads_dir: "Downloads (~/Downloads)",
         home_dir: "Home folder (~)",
         parent_dir: "Parent folder (..)",
+        storage_internal: "Internal",
+        storage_sdcard: "microSD",
+        sdcard_not_detected: "No microSD card detected",
+        no_files_here: "No matching files in this folder",
+        folder_read_error: "Cannot read folder",
         choose_photo: "Choose photo",
         choose_video: "Choose video",
         choose_file: "Choose file"
@@ -400,9 +406,15 @@ var STRINGS = {
         saved_path: "Zapisano: {path}",
 
         pictures_dir: "Zdjęcia (~/Pictures)",
+        videos_dir: "Wideo (~/Videos)",
         downloads_dir: "Pobrane (~/Downloads)",
         home_dir: "Katalog domowy (~)",
         parent_dir: "Katalog wyżej (..)",
+        storage_internal: "Pamięć telefonu",
+        storage_sdcard: "microSD",
+        sdcard_not_detected: "Nie wykryto karty microSD",
+        no_files_here: "Brak pasujących plików w tym folderze",
+        folder_read_error: "Nie można odczytać katalogu",
         choose_photo: "Wybierz zdjęcie",
         choose_video: "Wybierz wideo",
         choose_file: "Wybierz plik"
@@ -464,7 +476,8 @@ function formatSize(bytes) {
     if (!bytes || bytes <= 0) return ""
     if (bytes < 1024) return bytes + " B"
     if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB"
-    return (bytes / (1024 * 1024)).toFixed(1) + " MB"
+    if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MB"
+    return (bytes / (1024 * 1024 * 1024)).toFixed(1) + " GB"
 }
 
 function initials(name) {
@@ -478,6 +491,16 @@ function initials(name) {
 
 function avatarColor(seed) {
     var palette = ["#075E54", "#128C7E", "#25D366", "#1E88E5", "#8E24AA", "#D81B60", "#FB8C00", "#00897B", "#3949AB"]
+    var h = 0
+    var s = String(seed || "")
+    for (var i = 0; i < s.length; i++) {
+        h = (h * 31 + s.charCodeAt(i)) & 0x7fffffff
+    }
+    return palette[h % palette.length]
+}
+
+function senderNameColor(seed) {
+    var palette = ["#25D366", "#53BDEB", "#FFB74D", "#CE93D8", "#F48FB1", "#80CBC4", "#AED581", "#FF8A65", "#90CAF9"]
     var h = 0
     var s = String(seed || "")
     for (var i = 0; i < s.length; i++) {

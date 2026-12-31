@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -609,11 +610,19 @@ func (m *WAManager) handleEvent(raw any) {
 
 	case *events.JoinedGroup:
 		jid := evt.JID.String()
+		learned := m.ingestGroupParticipants(evt.Participants)
+		name := strings.TrimSpace(evt.Name)
+		if name == "" {
+			name = m.formatGroupFallbackName(evt.Participants)
+		}
 		_ = m.store.UpsertChat(Chat{
 			JID:     jid,
-			Name:    evt.Name,
+			Name:    name,
 			IsGroup: true,
 		})
+		if learned {
+			go m.RefreshContactNamesFromLocalDB()
+		}
 		m.hub.Publish("chat_updated", map[string]any{"jid": jid})
 
 	case *events.GroupInfo:
@@ -808,6 +817,14 @@ func (m *WAManager) RefreshContactNamesFromLocalDB() {
 
 	lidToPN := make(map[string]string)
 	pnToLID := make(map[string]string)
+	// Preserve any in-memory LID<->PN pairs learned from HistorySync or group metadata
+	m.mu.RLock()
+	for lid, pn := range m.lidToPN {
+		lidToPN[lid] = pn
+		pnToLID[pn] = lid
+	}
+	m.mu.RUnlock()
+
 	if rows, err := m.sqlDB.Query(`SELECT lid, pn FROM whatsmeow_lid_map`); err == nil {
 		for rows.Next() {
 			var lid, pn string
@@ -857,6 +874,9 @@ func (m *WAManager) RefreshContactNamesFromLocalDB() {
 		}
 		if wc.pushName != "" {
 			return wc.pushName
+		}
+		if wc.username != "" {
+			return "@" + strings.TrimPrefix(wc.username, "@")
 		}
 		return ""
 	}
@@ -970,9 +990,27 @@ func (m *WAManager) RefreshContactNamesFromLocalDB() {
 	m.hub.Publish("chat_updated", map[string]any{"names_refreshed": true})
 }
 
+func (m *WAManager) isSelfJID(jidStr string) bool {
+	if m.cli == nil || m.cli.Store == nil || m.cli.Store.ID == nil || jidStr == "" {
+		return false
+	}
+	selfPN := m.cli.Store.ID.ToNonAD().String()
+	if jidStr == selfPN {
+		return true
+	}
+	if m.canonicalizeParsedJID(m.cli.Store.ID.ToNonAD()).String() == m.CanonicalChatJID(jidStr) {
+		return true
+	}
+	if !m.cli.Store.LID.IsEmpty() && m.cli.Store.LID.ToNonAD().String() == NormalizeLegacyJID(jidStr) {
+		return true
+	}
+	return false
+}
+
 func (m *WAManager) resolveNameWithLID(jidStr string) string {
+	jidStr = NormalizeLegacyJID(jidStr)
 	name := m.store.ResolveDisplayName(jidStr)
-	if name != "" && !isFakeJIDName(jidStr, name) && !strings.HasPrefix(name, "+") && name != "Kontakt WhatsApp" && name != "Grupa WhatsApp" {
+	if name != "" && !isPlaceholderChatName(jidStr, name) && !strings.HasPrefix(name, "+") {
 		return name
 	}
 	if strings.HasSuffix(jidStr, "@lid") {
@@ -983,15 +1021,134 @@ func (m *WAManager) resolveNameWithLID(jidStr string) string {
 		if pn != "" {
 			pnJID := cleanPhoneDigits(pn) + "@s.whatsapp.net"
 			pnName := m.store.ResolveDisplayName(pnJID)
-			if pnName != "" && !isFakeJIDName(pnJID, pnName) && pnName != "Kontakt WhatsApp" {
+			if pnName != "" && !isPlaceholderChatName(pnJID, pnName) {
 				return pnName
 			}
 			if fp := formatPhoneNumber(pn); fp != "" {
 				return fp
 			}
 		}
+	} else if strings.HasSuffix(jidStr, "@s.whatsapp.net") {
+		pn := cleanPhoneDigits(strings.Split(strings.Split(jidStr, "@")[0], ":")[0])
+		if pn != "" {
+			m.mu.RLock()
+			lid := m.pnToLID[pn]
+			m.mu.RUnlock()
+			if lid != "" {
+				lidJID := lid + "@lid"
+				lidName := m.store.ResolveDisplayName(lidJID)
+				if lidName != "" && !isPlaceholderChatName(lidJID, lidName) && !strings.HasPrefix(lidName, "+") {
+					return lidName
+				}
+			}
+		}
 	}
 	return name
+}
+
+func isObfuscatedDisplayName(s string) bool {
+	s = strings.TrimSpace(s)
+	return s == "" || strings.ContainsAny(s, "•*")
+}
+
+func (m *WAManager) ingestGroupParticipants(participants []types.GroupParticipant) bool {
+	learned := false
+	for _, p := range participants {
+		lidJID := p.LID.ToNonAD()
+		if lidJID.IsEmpty() && p.JID.Server == types.HiddenUserServer {
+			lidJID = p.JID.ToNonAD()
+		}
+		pnJID := p.PhoneNumber.ToNonAD()
+		if pnJID.IsEmpty() && (p.JID.Server == types.DefaultUserServer || p.JID.Server == types.LegacyUserServer) {
+			pnJID = p.JID.ToNonAD()
+		}
+		if !lidJID.IsEmpty() && !pnJID.IsEmpty() {
+			if m.recordLIDPair(lidJID.User, pnJID.User, true) {
+				learned = true
+			}
+		}
+
+		canon := pnJID
+		if canon.IsEmpty() {
+			canon = m.canonicalizeParsedJID(p.JID)
+		}
+		if canon.IsEmpty() {
+			continue
+		}
+		username := strings.TrimPrefix(strings.TrimSpace(p.Username), "@")
+		pushName := ""
+		if !isObfuscatedDisplayName(p.DisplayName) {
+			pushName = strings.TrimSpace(p.DisplayName)
+		}
+		phone := m.phoneDigitsForJID(canon)
+		if (username != "" || pushName != "") && m.store != nil {
+			_ = m.store.UpsertContact(Contact{
+				JID:      canon.String(),
+				Phone:    phone,
+				PushName: pushName,
+				Username: username,
+			})
+			if !lidJID.IsEmpty() && lidJID.String() != canon.String() {
+				_ = m.store.UpsertContact(Contact{
+					JID:      lidJID.String(),
+					Phone:    phone,
+					PushName: pushName,
+					Username: username,
+				})
+			}
+		}
+	}
+	return learned
+}
+
+func (m *WAManager) formatGroupFallbackName(participants []types.GroupParticipant) string {
+	const maxNames = 4
+	seen := make(map[string]struct{}, len(participants))
+	names := make([]string, 0, maxNames+1)
+	totalOther := 0
+
+	for _, p := range participants {
+		canon := p.PhoneNumber.ToNonAD()
+		if canon.IsEmpty() {
+			canon = m.canonicalizeParsedJID(p.JID)
+		}
+		jidStr := canon.String()
+		if jidStr == "" || m.isSelfJID(jidStr) || (!p.LID.IsEmpty() && m.isSelfJID(p.LID.ToNonAD().String())) {
+			continue
+		}
+		name := m.resolveNameWithLID(jidStr)
+		if isPlaceholderChatName(jidStr, name) && !p.LID.IsEmpty() {
+			cand := m.resolveNameWithLID(p.LID.ToNonAD().String())
+			if !isPlaceholderChatName(p.LID.ToNonAD().String(), cand) {
+				name = cand
+			}
+		}
+		if isPlaceholderChatName(jidStr, name) && strings.TrimSpace(p.Username) != "" {
+			name = "@" + strings.TrimPrefix(strings.TrimSpace(p.Username), "@")
+		}
+		if isPlaceholderChatName(jidStr, name) && !isObfuscatedDisplayName(p.DisplayName) {
+			name = strings.TrimSpace(p.DisplayName)
+		}
+		if isPlaceholderChatName(jidStr, name) {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		totalOther++
+		if len(names) < maxNames {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	out := strings.Join(names, ", ")
+	if totalOther > maxNames {
+		out += "…"
+	}
+	return out
 }
 
 func (m *WAManager) SyncContactsAndGroups(ctx context.Context, forceGroups bool) {
@@ -1005,18 +1162,26 @@ func (m *WAManager) SyncContactsAndGroups(ctx context.Context, forceGroups bool)
 	m.mu.RLock()
 	sinceLast := time.Since(m.lastGroupSync)
 	m.mu.RUnlock()
+	learnedParticipants := false
 	if forceGroups || sinceLast > 24*time.Hour || m.store.HasUnnamedGroupChats() {
 		if groups, err := m.cli.GetJoinedGroups(ctx); err == nil {
 			m.mu.Lock()
 			m.lastGroupSync = time.Now()
 			m.mu.Unlock()
 			for _, g := range groups {
-				if g.Name == "" {
+				if m.ingestGroupParticipants(g.Participants) {
+					learnedParticipants = true
+				}
+				groupName := strings.TrimSpace(g.Name)
+				if groupName == "" {
+					groupName = m.formatGroupFallbackName(g.Participants)
+				}
+				if groupName == "" {
 					continue
 				}
 				_ = m.store.UpsertChat(Chat{
 					JID:     g.JID.String(),
-					Name:    g.Name,
+					Name:    groupName,
 					IsGroup: true,
 				})
 			}
@@ -1028,12 +1193,21 @@ func (m *WAManager) SyncContactsAndGroups(ctx context.Context, forceGroups bool)
 				break
 			}
 			if jid, err := types.ParseJID(gj); err == nil {
-				if gi, err := m.cli.GetGroupInfo(ctx, jid); err == nil && gi != nil && gi.Name != "" {
-					_ = m.store.UpsertChat(Chat{
-						JID:     gj,
-						Name:    gi.Name,
-						IsGroup: true,
-					})
+				if gi, err := m.cli.GetGroupInfo(ctx, jid); err == nil && gi != nil {
+					if m.ingestGroupParticipants(gi.Participants) {
+						learnedParticipants = true
+					}
+					groupName := strings.TrimSpace(gi.Name)
+					if groupName == "" {
+						groupName = m.formatGroupFallbackName(gi.Participants)
+					}
+					if groupName != "" {
+						_ = m.store.UpsertChat(Chat{
+							JID:     gj,
+							Name:    groupName,
+							IsGroup: true,
+						})
+					}
 				}
 			}
 			select {
@@ -1042,6 +1216,9 @@ func (m *WAManager) SyncContactsAndGroups(ctx context.Context, forceGroups bool)
 			case <-time.After(300 * time.Millisecond):
 			}
 		}
+	}
+	if learnedParticipants {
+		m.RefreshContactNamesFromLocalDB()
 	}
 	m.hub.Publish("chat_updated", map[string]any{"sync": true})
 }
@@ -1116,9 +1293,45 @@ func (m *WAManager) handleHistorySync(evt *events.HistorySync) {
 			continue
 		}
 		isGroup := canonJID.Server == types.GroupServer
-		name := conv.GetName()
+		name := strings.TrimSpace(conv.GetName())
 		if name == "" {
-			name = conv.GetDisplayName()
+			name = strings.TrimSpace(conv.GetDisplayName())
+		}
+		if name == "" && isGroup && len(conv.GetParticipant()) > 0 {
+			seen := make(map[string]struct{}, len(conv.GetParticipant()))
+			pNames := make([]string, 0, 4)
+			totalOther := 0
+			for _, gp := range conv.GetParticipant() {
+				if gp == nil {
+					continue
+				}
+				u := strings.TrimSpace(gp.GetUserJID())
+				if u == "" {
+					continue
+				}
+				cj := m.CanonicalChatJID(u)
+				if m.isSelfJID(cj) {
+					continue
+				}
+				rn := m.resolveNameWithLID(cj)
+				if isPlaceholderChatName(cj, rn) {
+					continue
+				}
+				if _, dup := seen[rn]; dup {
+					continue
+				}
+				seen[rn] = struct{}{}
+				totalOther++
+				if len(pNames) < 4 {
+					pNames = append(pNames, rn)
+				}
+			}
+			if len(pNames) > 0 {
+				name = strings.Join(pNames, ", ")
+				if totalOther > 4 {
+					name += "…"
+				}
+			}
 		}
 		if name == "" {
 			name = m.resolveNameWithLID(chatJID)
@@ -1156,19 +1369,39 @@ func (m *WAManager) processWebMessage(chatJID string, wm *waWeb.WebMessageInfo) 
 	}
 	fromMe := key.GetFromMe()
 	senderJID := chatJID
-	if p := key.GetParticipant(); p != "" {
-		if pj, err := types.ParseJID(p); err == nil {
+	rawParticipant := strings.TrimSpace(key.GetParticipant())
+	if rawParticipant == "" {
+		rawParticipant = strings.TrimSpace(wm.GetParticipant())
+	}
+	if rawParticipant != "" {
+		if pj, err := types.ParseJID(rawParticipant); err == nil {
 			senderJID = m.canonicalizeParsedJID(pj).String()
 		}
 	}
 	if fromMe && m.cli != nil && m.cli.Store != nil && m.cli.Store.ID != nil {
 		senderJID = m.cli.Store.ID.ToNonAD().String()
 	}
+	pushName := strings.TrimSpace(wm.GetPushName())
+	bizName := strings.TrimSpace(wm.GetVerifiedBizName())
+	if !fromMe && senderJID != "" && !strings.HasSuffix(senderJID, "@g.us") && (pushName != "" || bizName != "") {
+		if sj, err := types.ParseJID(senderJID); err == nil {
+			_ = m.store.UpsertContact(Contact{
+				JID:          senderJID,
+				Phone:        m.phoneDigitsForJID(sj),
+				PushName:     pushName,
+				BusinessName: bizName,
+			})
+		}
+	}
+	effectivePush := pushName
+	if effectivePush == "" {
+		effectivePush = bizName
+	}
 	ts := int64(wm.GetMessageTimestamp())
 	if ts == 0 {
 		ts = time.Now().Unix()
 	}
-	msg, specialHandled := m.extractMessage(chatJID, id, senderJID, wm.GetPushName(), fromMe, ts, wm.GetMessage(), false)
+	msg, specialHandled := m.extractMessage(chatJID, id, senderJID, effectivePush, fromMe, ts, wm.GetMessage(), false)
 	if specialHandled || msg == nil {
 		return
 	}
@@ -1342,7 +1575,7 @@ func (m *WAManager) extractMessage(chatJID, id, senderJID, pushName string, from
 			}
 		case waE2E.ProtocolMessage_MESSAGE_EDIT:
 			if k := pm.GetKey(); k != nil && k.GetID() != "" && pm.GetEditedMessage() != nil {
-				newText := extractPlainText(unwrapMessage(pm.GetEditedMessage()))
+				newText := m.extractPlainText(unwrapMessage(pm.GetEditedMessage()))
 				if newText != "" {
 					_ = m.store.UpdateMessageEdited(chatJID, k.GetID(), newText)
 					m.hub.Publish("message_updated", map[string]any{"chat_jid": chatJID, "id": k.GetID(), "body": newText, "edited": true})
@@ -1376,7 +1609,7 @@ func (m *WAManager) extractMessage(chatJID, id, senderJID, pushName string, from
 	}
 
 	senderName := m.resolveNameWithLID(senderJID)
-	if (senderName == "" || senderName == senderJID || strings.HasPrefix(senderName, "+")) && pushName != "" {
+	if (isPlaceholderChatName(senderJID, senderName) || strings.HasPrefix(senderName, "+")) && pushName != "" {
 		senderName = pushName
 	}
 
@@ -1398,11 +1631,20 @@ func (m *WAManager) extractMessage(chatJID, id, senderJID, pushName string, from
 		msg.QuoteID = ci.GetStanzaID()
 		if p := ci.GetParticipant(); p != "" {
 			if pj, err := types.ParseJID(p); err == nil {
-				msg.QuoteSender = m.store.ResolveDisplayName(pj.ToNonAD().String())
+				canon := m.canonicalizeParsedJID(pj)
+				if m.isSelfJID(canon.String()) || m.isSelfJID(pj.ToNonAD().String()) {
+					msg.QuoteSender = trDaemon("you")
+				} else {
+					qn := m.resolveNameWithLID(canon.String())
+					if isPlaceholderChatName(canon.String(), qn) && canon.String() != pj.ToNonAD().String() {
+						qn = m.resolveNameWithLID(pj.ToNonAD().String())
+					}
+					msg.QuoteSender = qn
+				}
 			}
 		}
 		if qm := ci.GetQuotedMessage(); qm != nil {
-			msg.QuoteText = extractPlainText(unwrapMessage(qm))
+			msg.QuoteText = m.extractPlainText(unwrapMessage(qm))
 		}
 	}
 
@@ -1414,13 +1656,13 @@ func (m *WAManager) extractMessage(chatJID, id, senderJID, pushName string, from
 	case raw.GetExtendedTextMessage() != nil:
 		et := raw.GetExtendedTextMessage()
 		msg.MsgType = "text"
-		msg.Body = et.GetText()
+		msg.Body = m.resolveMentions(et.GetText(), et.GetContextInfo())
 		extractQuote(et.GetContextInfo())
 
 	case raw.GetImageMessage() != nil:
 		im := raw.GetImageMessage()
 		msg.MsgType = "image"
-		msg.Caption = im.GetCaption()
+		msg.Caption = m.resolveMentions(im.GetCaption(), im.GetContextInfo())
 		msg.MediaMime = im.GetMimetype()
 		msg.MediaSize = int64(im.GetFileLength())
 		extractQuote(im.GetContextInfo())
@@ -1443,7 +1685,7 @@ func (m *WAManager) extractMessage(chatJID, id, senderJID, pushName string, from
 	case raw.GetVideoMessage() != nil:
 		vm := raw.GetVideoMessage()
 		msg.MsgType = "video"
-		msg.Caption = vm.GetCaption()
+		msg.Caption = m.resolveMentions(vm.GetCaption(), vm.GetContextInfo())
 		msg.MediaMime = vm.GetMimetype()
 		msg.MediaSize = int64(vm.GetFileLength())
 		msg.MediaDuration = int(vm.GetSeconds())
@@ -1490,7 +1732,7 @@ func (m *WAManager) extractMessage(chatJID, id, senderJID, pushName string, from
 	case raw.GetDocumentMessage() != nil:
 		dm := raw.GetDocumentMessage()
 		msg.MsgType = "document"
-		msg.Caption = dm.GetCaption()
+		msg.Caption = m.resolveMentions(dm.GetCaption(), dm.GetContextInfo())
 		msg.MediaMime = dm.GetMimetype()
 		msg.MediaName = dm.GetFileName()
 		if msg.MediaName == "" {
@@ -1562,7 +1804,103 @@ func (m *WAManager) extractMessage(chatJID, id, senderJID, pushName string, from
 	return msg, false
 }
 
-func extractPlainText(raw *waE2E.Message) string {
+func replaceMentionToken(text, userID, displayName string) string {
+	if userID == "" || displayName == "" || !strings.Contains(text, "@"+userID) {
+		return text
+	}
+	token := "@" + userID
+	replacement := "@" + strings.TrimPrefix(displayName, "@")
+	var b strings.Builder
+	b.Grow(len(text))
+	i := 0
+	for i < len(text) {
+		idx := strings.Index(text[i:], token)
+		if idx < 0 {
+			b.WriteString(text[i:])
+			break
+		}
+		pos := i + idx
+		end := pos + len(token)
+		// Ensure we don't partially match a longer numeric mention token
+		if end < len(text) && text[end] >= '0' && text[end] <= '9' {
+			b.WriteString(text[i : pos+1])
+			i = pos + 1
+			continue
+		}
+		b.WriteString(text[i:pos])
+		b.WriteString(replacement)
+		i = end
+	}
+	return b.String()
+}
+
+func (m *WAManager) resolveMentions(text string, ci *waE2E.ContextInfo) string {
+	if text == "" || ci == nil {
+		return text
+	}
+	mentioned := ci.GetMentionedJID()
+	if len(mentioned) == 0 || !strings.Contains(text, "@") {
+		return text
+	}
+	type pair struct {
+		user string
+		name string
+	}
+	pairs := make([]pair, 0, len(mentioned)*2)
+	seen := make(map[string]struct{}, len(mentioned)*2)
+	addPair := func(user, name string) {
+		if user == "" || name == "" {
+			return
+		}
+		if _, ok := seen[user]; ok {
+			return
+		}
+		seen[user] = struct{}{}
+		pairs = append(pairs, pair{user: user, name: name})
+	}
+
+	for _, rawJID := range mentioned {
+		pj, err := types.ParseJID(strings.TrimSpace(rawJID))
+		if err != nil || pj.IsEmpty() {
+			continue
+		}
+		pj = pj.ToNonAD()
+		canon := m.canonicalizeParsedJID(pj)
+		var resolved string
+		if m.isSelfJID(canon.String()) || m.isSelfJID(pj.String()) {
+			if m.cli != nil && m.cli.Store != nil && strings.TrimSpace(m.cli.Store.PushName) != "" {
+				resolved = strings.TrimSpace(m.cli.Store.PushName)
+			} else {
+				resolved = trDaemon("you")
+			}
+		} else {
+			resolved = m.resolveNameWithLID(canon.String())
+			if isPlaceholderChatName(canon.String(), resolved) && canon.String() != pj.String() {
+				resolved = m.resolveNameWithLID(pj.String())
+			}
+		}
+		if resolved == "" || isPlaceholderChatName(canon.String(), resolved) {
+			continue
+		}
+		addPair(pj.User, resolved)
+		if canon.User != "" && canon.User != pj.User {
+			addPair(canon.User, resolved)
+		}
+	}
+	if len(pairs) == 0 {
+		return text
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		return len(pairs[i].user) > len(pairs[j].user)
+	})
+	out := text
+	for _, p := range pairs {
+		out = replaceMentionToken(out, p.user, p.name)
+	}
+	return out
+}
+
+func (m *WAManager) extractPlainText(raw *waE2E.Message) string {
 	if raw == nil {
 		return ""
 	}
@@ -1570,17 +1908,17 @@ func extractPlainText(raw *waE2E.Message) string {
 		return s
 	}
 	if et := raw.GetExtendedTextMessage(); et != nil {
-		return et.GetText()
+		return m.resolveMentions(et.GetText(), et.GetContextInfo())
 	}
 	if im := raw.GetImageMessage(); im != nil {
 		if im.GetCaption() != "" {
-			return "📷 " + im.GetCaption()
+			return "📷 " + m.resolveMentions(im.GetCaption(), im.GetContextInfo())
 		}
 		return trDaemon("preview_photo")
 	}
 	if vm := raw.GetVideoMessage(); vm != nil {
 		if vm.GetCaption() != "" {
-			return "🎥 " + vm.GetCaption()
+			return "🎥 " + m.resolveMentions(vm.GetCaption(), vm.GetContextInfo())
 		}
 		return trDaemon("preview_video")
 	}
@@ -1637,7 +1975,7 @@ func (m *WAManager) handleChatPresence(evt *events.ChatPresence) {
 	m.hub.Publish("typing", map[string]any{
 		"chat_jid":    chatJID,
 		"sender_jid":  senderJID,
-		"sender_name": m.store.ResolveDisplayName(senderJID),
+		"sender_name": m.resolveNameWithLID(senderJID),
 		"state":       state,
 	})
 }
@@ -2166,11 +2504,13 @@ func (m *WAManager) SendStatus(ctx context.Context, text, filePath, bgColor stri
 		st.SenderJID = m.cli.Store.ID.ToNonAD().String()
 	}
 
+	var fileData []byte
 	if filePath != "" {
 		data, err := os.ReadFile(filePath)
 		if err != nil {
 			return err
 		}
+		fileData = data
 		mimeType := http.DetectContentType(data)
 		up, err := m.cli.Upload(ctx, data, whatsmeow.MediaImage)
 		if err != nil {
@@ -2218,11 +2558,9 @@ func (m *WAManager) SendStatus(ctx context.Context, text, filePath, bgColor stri
 		return err
 	}
 	st.ID = resp.ID
-	if filePath != "" {
-		if data, err := os.ReadFile(filePath); err == nil {
-			if rel, err := m.saveMediaFile("status_"+resp.ID, st.MediaMime, filepath.Base(filePath), data); err == nil {
-				st.MediaPath = rel
-			}
+	if filePath != "" && len(fileData) > 0 {
+		if rel, err := m.saveMediaFile("status_"+resp.ID, st.MediaMime, filepath.Base(filePath), fileData); err == nil {
+			st.MediaPath = rel
 		}
 	}
 	_ = m.store.UpsertStatus(st)
@@ -2359,15 +2697,45 @@ func (m *WAManager) GetChatDetails(ctx context.Context, chatJID string) (map[str
 	if chat != nil {
 		out["chat"] = chat
 	}
-	if strings.HasSuffix(chatJID, "@g.us") && m.cli.IsConnected() {
+	if strings.HasSuffix(chatJID, "@g.us") && m.cli != nil && m.cli.IsConnected() {
 		if jid, err := types.ParseJID(chatJID); err == nil {
-			if gi, err := m.cli.GetGroupInfo(ctx, jid); err == nil {
+			if gi, err := m.cli.GetGroupInfo(ctx, jid); err == nil && gi != nil {
+				learned := m.ingestGroupParticipants(gi.Participants)
+				groupName := strings.TrimSpace(gi.Name)
+				if groupName == "" {
+					groupName = m.formatGroupFallbackName(gi.Participants)
+				}
+				if groupName != "" {
+					out["name"] = groupName
+					_ = m.store.UpsertChat(Chat{
+						JID:     chatJID,
+						Name:    groupName,
+						IsGroup: true,
+					})
+				}
 				parts := make([]map[string]any, 0, len(gi.Participants))
 				for _, p := range gi.Participants {
-					pj := p.JID.ToNonAD().String()
+					canon := p.PhoneNumber.ToNonAD()
+					if canon.IsEmpty() {
+						canon = m.canonicalizeParsedJID(p.JID)
+					}
+					pj := canon.String()
+					pName := m.resolveNameWithLID(pj)
+					if isPlaceholderChatName(pj, pName) && !p.LID.IsEmpty() {
+						cand := m.resolveNameWithLID(p.LID.ToNonAD().String())
+						if !isPlaceholderChatName(p.LID.ToNonAD().String(), cand) {
+							pName = cand
+						}
+					}
+					if isPlaceholderChatName(pj, pName) && strings.TrimSpace(p.Username) != "" {
+						pName = "@" + strings.TrimPrefix(strings.TrimSpace(p.Username), "@")
+					}
+					if isPlaceholderChatName(pj, pName) && !isObfuscatedDisplayName(p.DisplayName) {
+						pName = strings.TrimSpace(p.DisplayName)
+					}
 					parts = append(parts, map[string]any{
 						"jid":            pj,
-						"name":           m.resolveNameWithLID(pj),
+						"name":           pName,
 						"phone":          m.resolvePhoneForJID(pj),
 						"is_admin":       p.IsAdmin,
 						"is_super_admin": p.IsSuperAdmin,
@@ -2376,6 +2744,9 @@ func (m *WAManager) GetChatDetails(ctx context.Context, chatJID string) (map[str
 				out["topic"] = gi.Topic
 				out["participants"] = parts
 				out["owner"] = gi.OwnerJID.String()
+				if learned {
+					go m.RefreshContactNamesFromLocalDB()
+				}
 			}
 		}
 	}

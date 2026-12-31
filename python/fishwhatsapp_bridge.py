@@ -4,6 +4,7 @@
 import http.client
 import json
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -634,11 +635,166 @@ def cancel_voice_record():
     return {"ok": True}
 
 
-# === Local Directory Browser ===
-# Lists visible user folders and filters media extensions for the QML file picker page.
+# === Local Directory Browser & microSD Storage Detection ===
+# Detects mounted Sailfish OS microSD volumes and lists visible folders/media for the QML file picker.
 # --- Safe File Picker ---
 
+_PSEUDO_FS_TYPES = frozenset({
+    "autofs", "bpf", "cgroup", "cgroup2", "configfs", "debugfs", "devpts",
+    "devtmpfs", "efivarfs", "fusectl", "hugetlbfs", "mqueue", "overlay",
+    "proc", "pstore", "rpc_pipefs", "securityfs", "selinuxfs", "squashfs",
+    "sysfs", "tmpfs", "tracefs",
+})
+
+_IMG_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif"})
+_VID_EXTS = frozenset({".mp4", ".mov", ".mkv", ".webm", ".3gp", ".avi", ".m4v"})
+_AUD_EXTS = frozenset({".ogg", ".opus", ".mp3", ".m4a", ".wav", ".flac", ".aac", ".amr"})
+
+
+def _unescape_mount_path(raw):
+    """Unescape Linux /proc/mounts octal sequences such as \\040 (space)."""
+    if "\\" not in raw:
+        return raw
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def _current_usernames():
+    names = []
+    try:
+        names.append(pwd.getpwuid(os.getuid()).pw_name)
+    except Exception:
+        pass
+    env_user = (os.environ.get("USER") or "").strip()
+    if env_user and env_user not in names:
+        names.append(env_user)
+    for fallback in ("defaultuser", "nemo", str(os.getuid())):
+        if fallback not in names:
+            names.append(fallback)
+    return names
+
+
+def _is_removable_mount_path(mount_point, users):
+    mp = mount_point.rstrip("/")
+    if not mp:
+        return False
+    for u in users:
+        prefix = f"/run/media/{u}/"
+        if mp.startswith(prefix) and len(mp) > len(prefix):
+            return True
+    if mp == "/media/sdcard" or mp.startswith("/media/sdcard/"):
+        return True
+    if mp.startswith("/mnt/sdcard") or mp.startswith("/mnt/media_rw/"):
+        return True
+    return False
+
+
+def _stat_storage_bytes(path):
+    try:
+        st = os.statvfs(path)
+        return int(st.f_bavail * st.f_frsize), int(st.f_blocks * st.f_frsize)
+    except OSError:
+        return 0, 0
+
+
+def detect_microsd_mounts(proc_mounts_path="/proc/mounts", scan_bases=None, include_stats=False):
+    """Detect readable mounted microSD / external storage volumes on Sailfish OS."""
+    users = _current_usernames()
+    candidates = []
+
+    if proc_mounts_path and os.path.isfile(proc_mounts_path):
+        try:
+            with open(proc_mounts_path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) < 3:
+                        continue
+                    mount_point = _unescape_mount_path(parts[1])
+                    fs_type = parts[2].lower()
+                    if fs_type in _PSEUDO_FS_TYPES:
+                        continue
+                    if _is_removable_mount_path(mount_point, users):
+                        candidates.append(mount_point)
+        except OSError:
+            pass
+
+    if scan_bases is None:
+        bases = [f"/run/media/{u}" for u in users] + ["/media/sdcard"]
+        require_mount = True
+    else:
+        bases = list(scan_bases)
+        require_mount = False
+
+    for base in bases:
+        if not base or not os.path.isdir(base):
+            continue
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    if entry.name.startswith("."):
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        continue
+                    full = entry.path
+                    if require_mount and not os.path.ismount(full):
+                        # Accept Sailfish /media/sdcard/<uuid> symlinks pointing to real mounts
+                        real = os.path.realpath(full)
+                        if not os.path.ismount(real):
+                            continue
+                    candidates.append(full)
+        except OSError:
+            continue
+
+    seen_real = set()
+    mounts = []
+    for mp in candidates:
+        abs_mp = os.path.abspath(mp)
+        if not os.path.isdir(abs_mp) or not os.access(abs_mp, os.R_OK | os.X_OK):
+            continue
+        real_mp = os.path.realpath(abs_mp)
+        if real_mp in seen_real:
+            continue
+        seen_real.add(real_mp)
+        free_b, total_b = _stat_storage_bytes(abs_mp) if include_stats else (0, 0)
+        label = os.path.basename(abs_mp.rstrip("/")) or "microSD"
+        mounts.append({
+            "name": label,
+            "path": abs_mp,
+            "free_bytes": free_b,
+            "total_bytes": total_b,
+        })
+
+    mounts.sort(key=lambda item: item["name"].lower())
+    return mounts
+
+
+def list_storage_roots():
+    return {
+        "ok": True,
+        "home": os.path.expanduser("~"),
+        "sdcard_mounts": detect_microsd_mounts(include_stats=True),
+    }
+
+
 def list_directory(path="", mode="all"):
+    sdcard_mounts = detect_microsd_mounts()
+    sdcard_roots = {os.path.abspath(m["path"]) for m in sdcard_mounts}
+
+    if path == "sdcard":
+        if sdcard_mounts:
+            path = sdcard_mounts[0]["path"]
+        else:
+            return {
+                "ok": False,
+                "error": _py_tr("No microSD card detected", "Nie wykryto karty microSD"),
+                "path": "",
+                "parent": "",
+                "entries": [],
+                "sdcard_mounts": sdcard_mounts,
+            }
+
     if not path:
         if mode == "image":
             path = os.path.expanduser("~/Pictures")
@@ -652,41 +808,58 @@ def list_directory(path="", mode="all"):
     if not os.path.isdir(path):
         path = os.path.expanduser("~")
 
-    img_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
-    vid_exts = {".mp4", ".mov", ".mkv", ".webm", ".3gp"}
-    aud_exts = {".ogg", ".opus", ".mp3", ".m4a", ".wav", ".flac", ".aac"}
-
     entries = []
     try:
-        for name in sorted(os.listdir(path), key=lambda s: s.lower()):
-            if name.startswith("."):
-                continue
-            full = os.path.join(path, name)
-            is_dir = os.path.isdir(full)
-            if not is_dir:
-                ext = os.path.splitext(name)[1].lower()
-                if mode == "image" and ext not in img_exts:
+        with os.scandir(path) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("."):
                     continue
-                if mode == "video" and ext not in vid_exts:
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=True)
+                except OSError:
                     continue
-                if mode == "audio" and ext not in aud_exts:
-                    continue
-            try:
-                size = 0 if is_dir else os.path.getsize(full)
-                mtime = int(os.path.getmtime(full))
-            except Exception:
-                size = 0
-                mtime = 0
-            entries.append({
-                "name": name,
-                "path": full,
-                "is_dir": is_dir,
-                "size": size,
-                "mtime": mtime,
-            })
+                if not is_dir:
+                    ext = os.path.splitext(name)[1].lower()
+                    if mode == "image" and ext not in _IMG_EXTS:
+                        continue
+                    if mode == "video" and ext not in _VID_EXTS:
+                        continue
+                    if mode == "audio" and ext not in _AUD_EXTS:
+                        continue
+                try:
+                    st = entry.stat(follow_symlinks=True)
+                    size = 0 if is_dir else int(st.st_size)
+                    mtime = int(st.st_mtime)
+                except OSError:
+                    size = 0
+                    mtime = 0
+                entries.append({
+                    "name": name,
+                    "path": entry.path,
+                    "is_dir": is_dir,
+                    "size": size,
+                    "mtime": mtime,
+                })
     except Exception as e:
-        return {"ok": False, "error": str(e), "path": path, "entries": []}
+        return {
+            "ok": False,
+            "error": str(e),
+            "path": path,
+            "parent": os.path.dirname(path) if path != "/" else "",
+            "entries": [],
+            "sdcard_mounts": sdcard_mounts,
+        }
 
     entries.sort(key=lambda x: (not x["is_dir"], -x["mtime"] if not x["is_dir"] else 0, x["name"].lower()))
-    parent = os.path.dirname(path) if path != "/" else ""
-    return {"ok": True, "path": path, "parent": parent, "entries": entries}
+    if path == "/" or path in sdcard_roots:
+        parent = ""
+    else:
+        parent = os.path.dirname(path)
+    return {
+        "ok": True,
+        "path": path,
+        "parent": parent,
+        "entries": entries,
+        "sdcard_mounts": sdcard_mounts,
+    }

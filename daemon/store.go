@@ -19,20 +19,22 @@ import (
 // === Domain Models & Store Struct ===
 // Defines JSON-serializable entities for chats, messages, reactions, contacts, statuses, and call logs.
 type Chat struct {
-	JID           string `json:"jid"`
-	Name          string `json:"name"`
-	Phone         string `json:"phone"`
-	IsGroup       bool   `json:"is_group"`
-	LastMsgID     string `json:"last_msg_id"`
-	LastMsgText   string `json:"last_msg_text"`
-	LastMsgTS     int64  `json:"last_msg_ts"`
-	LastMsgFromMe bool   `json:"last_msg_from_me"`
-	UnreadCount   int    `json:"unread_count"`
-	Archived      bool   `json:"archived"`
-	MutedUntil    int64  `json:"muted_until"`
-	Pinned        bool   `json:"pinned"`
-	AvatarPath    string `json:"avatar_path"`
-	UpdatedAt     int64  `json:"updated_at"`
+	JID               string `json:"jid"`
+	Name              string `json:"name"`
+	Phone             string `json:"phone"`
+	IsGroup           bool   `json:"is_group"`
+	LastMsgID         string `json:"last_msg_id"`
+	LastMsgText       string `json:"last_msg_text"`
+	LastMsgTS         int64  `json:"last_msg_ts"`
+	LastMsgFromMe     bool   `json:"last_msg_from_me"`
+	LastMsgSenderJID  string `json:"last_msg_sender_jid"`
+	LastMsgSenderName string `json:"last_msg_sender_name"`
+	UnreadCount       int    `json:"unread_count"`
+	Archived          bool   `json:"archived"`
+	MutedUntil        int64  `json:"muted_until"`
+	Pinned            bool   `json:"pinned"`
+	AvatarPath        string `json:"avatar_path"`
+	UpdatedAt         int64  `json:"updated_at"`
 }
 
 type ReactionItem struct {
@@ -183,6 +185,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_jid, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_sender_jid ON messages(sender_jid);
 
 CREATE TABLE IF NOT EXISTS contacts (
 	jid TEXT PRIMARY KEY,
@@ -239,12 +242,21 @@ CREATE TABLE IF NOT EXISTS settings (
 	// Idempotent column migrations for existing databases
 	alters := []string{
 		`ALTER TABLE chats ADD COLUMN phone TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE chats ADD COLUMN last_msg_sender_jid TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE chats ADD COLUMN last_msg_sender_name TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE contacts ADD COLUMN username TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE call_logs ADD COLUMN peer_phone TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alters {
 		_, _ = s.db.Exec(stmt)
 	}
+	// Backfill last message sender metadata for existing group/1:1 chats once
+	_, _ = s.db.Exec(`
+		UPDATE chats
+		SET last_msg_sender_jid = COALESCE((SELECT m.sender_jid FROM messages m WHERE m.chat_jid = chats.jid AND m.id = chats.last_msg_id LIMIT 1), ''),
+		    last_msg_sender_name = COALESCE((SELECT m.sender_name FROM messages m WHERE m.chat_jid = chats.jid AND m.id = chats.last_msg_id LIMIT 1), '')
+		WHERE last_msg_id != '' AND last_msg_from_me = 0 AND (last_msg_sender_jid = '' OR last_msg_sender_name = '')
+	`)
 	return nil
 }
 
@@ -443,14 +455,37 @@ func (s *AppStore) MergeDuplicateChats(aliases map[string]string) (int, error) {
 		}
 	}
 
-	// Keep only mappings that actually touch existing chats (fast O(chats) no-op when clean).
+	// Keep only mappings that actually touch existing chats or group message senders (fast no-op when clean).
 	active := make(map[string]string)
 	for src, dst := range mergeMap {
 		if existingChats[src] {
 			active[src] = dst
 		}
 	}
-	if len(active) == 0 {
+
+	senderAliases := make(map[string]string)
+	if sRows, err := s.db.Query(`
+		SELECT DISTINCT sender_jid FROM messages
+		WHERE sender_jid LIKE '%@lid' OR sender_jid LIKE '%@c.us' OR sender_jid LIKE '%:%'
+	`); err == nil {
+		for sRows.Next() {
+			var sj string
+			if err := sRows.Scan(&sj); err == nil && sj != "" {
+				if dst, ok := mergeMap[sj]; ok && dst != sj {
+					senderAliases[sj] = dst
+				} else if norm := NormalizeLegacyJID(sj); norm != "" && norm != sj {
+					if dst2, ok := mergeMap[norm]; ok && dst2 != sj {
+						senderAliases[sj] = dst2
+					} else {
+						senderAliases[sj] = norm
+					}
+				}
+			}
+		}
+		sRows.Close()
+	}
+
+	if len(active) == 0 && len(senderAliases) == 0 {
 		return 0, nil
 	}
 
@@ -465,9 +500,11 @@ func (s *AppStore) MergeDuplicateChats(aliases map[string]string) (int, error) {
 		var isGroup, fromMe, archived, pinned int
 		err := tx.QueryRow(`
 			SELECT jid, name, COALESCE(phone,''), is_group, last_msg_id, last_msg_text, last_msg_ts, last_msg_from_me,
+			       COALESCE(last_msg_sender_jid,''), COALESCE(last_msg_sender_name,''),
 			       unread_count, archived, muted_until, pinned, avatar_path, updated_at
 			FROM chats WHERE jid = ?
 		`, jid).Scan(&c.JID, &c.Name, &c.Phone, &isGroup, &c.LastMsgID, &c.LastMsgText, &c.LastMsgTS, &fromMe,
+			&c.LastMsgSenderJID, &c.LastMsgSenderName,
 			&c.UnreadCount, &archived, &c.MutedUntil, &pinned, &c.AvatarPath, &c.UpdatedAt)
 		if err != nil {
 			return nil, false
@@ -507,6 +544,8 @@ func (s *AppStore) MergeDuplicateChats(aliases map[string]string) (int, error) {
 					target.LastMsgText = srcChat.LastMsgText
 					target.LastMsgTS = srcChat.LastMsgTS
 					target.LastMsgFromMe = srcChat.LastMsgFromMe
+					target.LastMsgSenderJID = srcChat.LastMsgSenderJID
+					target.LastMsgSenderName = srcChat.LastMsgSenderName
 				}
 				if srcChat.UnreadCount > target.UnreadCount {
 					target.UnreadCount = srcChat.UnreadCount
@@ -527,8 +566,8 @@ func (s *AppStore) MergeDuplicateChats(aliases map[string]string) (int, error) {
 				target.Phone = formatPhoneNumber(strings.Split(dstJID, "@")[0])
 			}
 			if _, err := tx.Exec(`
-				INSERT INTO chats (jid, name, phone, is_group, last_msg_id, last_msg_text, last_msg_ts, last_msg_from_me, unread_count, archived, muted_until, pinned, avatar_path, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				INSERT INTO chats (jid, name, phone, is_group, last_msg_id, last_msg_text, last_msg_ts, last_msg_from_me, last_msg_sender_jid, last_msg_sender_name, unread_count, archived, muted_until, pinned, avatar_path, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(jid) DO UPDATE SET
 					name = excluded.name,
 					phone = excluded.phone,
@@ -537,6 +576,8 @@ func (s *AppStore) MergeDuplicateChats(aliases map[string]string) (int, error) {
 					last_msg_text = excluded.last_msg_text,
 					last_msg_ts = excluded.last_msg_ts,
 					last_msg_from_me = excluded.last_msg_from_me,
+					last_msg_sender_jid = excluded.last_msg_sender_jid,
+					last_msg_sender_name = excluded.last_msg_sender_name,
 					unread_count = excluded.unread_count,
 					archived = excluded.archived,
 					muted_until = excluded.muted_until,
@@ -544,8 +585,9 @@ func (s *AppStore) MergeDuplicateChats(aliases map[string]string) (int, error) {
 					avatar_path = excluded.avatar_path,
 					updated_at = excluded.updated_at
 			`, target.JID, target.Name, target.Phone, boolToInt(target.IsGroup), target.LastMsgID, target.LastMsgText,
-				target.LastMsgTS, boolToInt(target.LastMsgFromMe), target.UnreadCount, boolToInt(target.Archived),
-				target.MutedUntil, boolToInt(target.Pinned), target.AvatarPath, target.UpdatedAt); err != nil {
+				target.LastMsgTS, boolToInt(target.LastMsgFromMe), target.LastMsgSenderJID, target.LastMsgSenderName,
+				target.UnreadCount, boolToInt(target.Archived), target.MutedUntil, boolToInt(target.Pinned),
+				target.AvatarPath, target.UpdatedAt); err != nil {
 				return 0, err
 			}
 		}
@@ -579,6 +621,7 @@ func (s *AppStore) MergeDuplicateChats(aliases map[string]string) (int, error) {
 			return 0, err
 		}
 		_, _ = tx.Exec(`UPDATE messages SET sender_jid = ? WHERE sender_jid = ?`, dstJID, srcJID)
+		_, _ = tx.Exec(`UPDATE chats SET last_msg_sender_jid = ? WHERE last_msg_sender_jid = ?`, dstJID, srcJID)
 		_, _ = tx.Exec(`UPDATE call_logs SET peer_jid = ? WHERE peer_jid = ?`, dstJID, srcJID)
 		_, _ = tx.Exec(`UPDATE statuses SET sender_jid = ? WHERE sender_jid = ?`, dstJID, srcJID)
 		_, _ = tx.Exec(`DELETE FROM chats WHERE jid = ?`, srcJID)
@@ -587,24 +630,52 @@ func (s *AppStore) MergeDuplicateChats(aliases map[string]string) (int, error) {
 		var lastMsg Message
 		var fromMeInt, deletedInt int
 		err = tx.QueryRow(`
-			SELECT id, from_me, timestamp, msg_type, body, caption, media_name, deleted
+			SELECT id, sender_jid, sender_name, from_me, timestamp, msg_type, body, caption, media_name, deleted
 			FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT 1
-		`, dstJID).Scan(&lastMsg.ID, &fromMeInt, &lastMsg.Timestamp, &lastMsg.MsgType, &lastMsg.Body, &lastMsg.Caption, &lastMsg.MediaName, &deletedInt)
+		`, dstJID).Scan(&lastMsg.ID, &lastMsg.SenderJID, &lastMsg.SenderName, &fromMeInt, &lastMsg.Timestamp, &lastMsg.MsgType, &lastMsg.Body, &lastMsg.Caption, &lastMsg.MediaName, &deletedInt)
 		if err == nil && lastMsg.ID != "" {
 			lastMsg.FromMe = fromMeInt != 0
 			lastMsg.Deleted = deletedInt != 0
 			preview := messagePreview(lastMsg)
+			senderJID := lastMsg.SenderJID
+			senderName := lastMsg.SenderName
+			if lastMsg.FromMe {
+				senderJID = ""
+				senderName = ""
+			}
 			_, _ = tx.Exec(`
 				UPDATE chats SET
 					last_msg_id = ?,
 					last_msg_text = ?,
 					last_msg_ts = CASE WHEN ? >= last_msg_ts THEN ? ELSE last_msg_ts END,
-					last_msg_from_me = ?
+					last_msg_from_me = ?,
+					last_msg_sender_jid = ?,
+					last_msg_sender_name = ?
 				WHERE jid = ? AND (? >= last_msg_ts OR last_msg_text = '')
-			`, lastMsg.ID, preview, lastMsg.Timestamp, lastMsg.Timestamp, boolToInt(lastMsg.FromMe), dstJID, lastMsg.Timestamp)
+			`, lastMsg.ID, preview, lastMsg.Timestamp, lastMsg.Timestamp, boolToInt(lastMsg.FromMe), senderJID, senderName, dstJID, lastMsg.Timestamp)
 		}
 
 		merged++
+	}
+
+	// Canonicalize group/broadcast message sender_jid values even when no 1:1 chat existed for that LID
+	if len(senderAliases) > 0 {
+		updMsgSenderJID, err := tx.Prepare(`UPDATE messages SET sender_jid = ? WHERE sender_jid = ?`)
+		if err == nil {
+			defer updMsgSenderJID.Close()
+		}
+		updChatSenderJID, err2 := tx.Prepare(`UPDATE chats SET last_msg_sender_jid = ? WHERE last_msg_sender_jid = ?`)
+		if err2 == nil {
+			defer updChatSenderJID.Close()
+		}
+		for src, dst := range senderAliases {
+			if updMsgSenderJID != nil {
+				_, _ = updMsgSenderJID.Exec(dst, src)
+			}
+			if updChatSenderJID != nil {
+				_, _ = updChatSenderJID.Exec(dst, src)
+			}
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -691,11 +762,25 @@ func (s *AppStore) BulkApplyContactsAndNames(contacts []Contact, jidDisplayNames
 	}
 	defer updateChatPhoneStmt.Close()
 
-	updateMsgSenderStmt, err := tx.Prepare(`UPDATE messages SET sender_name = ? WHERE sender_jid = ? AND from_me = 0`)
+	updateMsgSenderStmt, err := tx.Prepare(`
+		UPDATE messages SET sender_name = ?
+		WHERE sender_jid = ? AND from_me = 0
+		  AND (? NOT LIKE '+%' OR sender_name = '' OR sender_name = sender_jid OR sender_name = 'Kontakt WhatsApp' OR sender_name = 'Grupa WhatsApp' OR sender_name = 'WhatsApp Contact' OR sender_name = 'WhatsApp Group' OR sender_name LIKE '+%')
+	`)
 	if err != nil {
 		return err
 	}
 	defer updateMsgSenderStmt.Close()
+
+	updateChatLastSenderStmt, err := tx.Prepare(`
+		UPDATE chats SET last_msg_sender_name = ?
+		WHERE last_msg_sender_jid = ? AND last_msg_from_me = 0
+		  AND (? NOT LIKE '+%' OR last_msg_sender_name = '' OR last_msg_sender_name = last_msg_sender_jid OR last_msg_sender_name = 'Kontakt WhatsApp' OR last_msg_sender_name = 'Grupa WhatsApp' OR last_msg_sender_name = 'WhatsApp Contact' OR last_msg_sender_name = 'WhatsApp Group' OR last_msg_sender_name LIKE '+%')
+	`)
+	if err != nil {
+		return err
+	}
+	defer updateChatLastSenderStmt.Close()
 
 	updateCallStmt, err := tx.Prepare(`UPDATE call_logs SET peer_name = ? WHERE peer_jid = ?`)
 	if err != nil {
@@ -714,7 +799,8 @@ func (s *AppStore) BulkApplyContactsAndNames(contacts []Contact, jidDisplayNames
 			continue
 		}
 		_, _ = updateChatStmt.Exec(name, jid)
-		_, _ = updateMsgSenderStmt.Exec(name, jid)
+		_, _ = updateMsgSenderStmt.Exec(name, jid, name)
+		_, _ = updateChatLastSenderStmt.Exec(name, jid, name)
 		_, _ = updateCallStmt.Exec(name, jid)
 	}
 
@@ -766,7 +852,7 @@ func (s *AppStore) ListUnnamedGroupJIDs() []string {
 	rows, err := s.db.Query(`
 		SELECT jid FROM chats
 		WHERE is_group = 1 AND (
-			name = '' OR name = jid OR name = 'Grupa WhatsApp'
+			name = '' OR name = jid OR name = 'Grupa WhatsApp' OR name = 'WhatsApp Group'
 			OR name = ('+' || substr(jid, 1, instr(jid, '@') - 1))
 		)
 	`)
@@ -826,8 +912,18 @@ func (s *AppStore) UpsertContact(c Contact) error {
 		if bestName != "" {
 			_, _ = s.db.Exec(`
 				UPDATE chats SET name = ?
-				WHERE jid = ? AND is_group = 0 AND (name = '' OR name = jid OR name = 'Kontakt WhatsApp' OR name LIKE '+%' OR name GLOB '[0-9]*')
+				WHERE jid = ? AND is_group = 0 AND (name = '' OR name = jid OR name = 'Kontakt WhatsApp' OR name = 'WhatsApp Contact' OR name LIKE '+%' OR name GLOB '[0-9]*')
 			`, bestName, c.JID)
+			_, _ = s.db.Exec(`
+				UPDATE messages SET sender_name = ?
+				WHERE sender_jid = ? AND from_me = 0
+				  AND (? NOT LIKE '+%' OR sender_name = '' OR sender_name = sender_jid OR sender_name = 'Kontakt WhatsApp' OR sender_name = 'Grupa WhatsApp' OR sender_name = 'WhatsApp Contact' OR sender_name = 'WhatsApp Group' OR sender_name LIKE '+%')
+			`, bestName, c.JID, bestName)
+			_, _ = s.db.Exec(`
+				UPDATE chats SET last_msg_sender_name = ?
+				WHERE last_msg_sender_jid = ? AND last_msg_from_me = 0
+				  AND (? NOT LIKE '+%' OR last_msg_sender_name = '' OR last_msg_sender_name = last_msg_sender_jid OR last_msg_sender_name = 'Kontakt WhatsApp' OR last_msg_sender_name = 'Grupa WhatsApp' OR last_msg_sender_name = 'WhatsApp Contact' OR last_msg_sender_name = 'WhatsApp Group' OR last_msg_sender_name LIKE '+%')
+			`, bestName, c.JID, bestName)
 		}
 		if c.Phone != "" {
 			if fp := formatPhoneNumber(c.Phone); fp != "" {
@@ -851,21 +947,18 @@ func bestContactName(c Contact) string {
 	if c.PushName != "" {
 		return c.PushName
 	}
+	if c.Username != "" {
+		return "@" + strings.TrimPrefix(c.Username, "@")
+	}
 	if c.Phone != "" {
 		if fp := formatPhoneNumber(c.Phone); fp != "" {
 			return fp
 		}
 	}
-	if c.Username != "" {
-		return "@" + strings.TrimPrefix(c.Username, "@")
-	}
 	return ""
 }
 
-func (s *AppStore) ResolveDisplayName(jid string) string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
+func (s *AppStore) resolveDisplayNameLocked(jid string) string {
 	var fullName, bizName, pushName, username, phone string
 	_ = s.db.QueryRow(`
 		SELECT COALESCE(full_name,''), COALESCE(business_name,''), COALESCE(push_name,''), COALESCE(username,''), COALESCE(phone,'')
@@ -883,17 +976,20 @@ func (s *AppStore) ResolveDisplayName(jid string) string {
 
 	var chatName string
 	_ = s.db.QueryRow(`SELECT name FROM chats WHERE jid = ?`, jid).Scan(&chatName)
-	if chatName != "" && !isFakeJIDName(jid, chatName) && chatName != "Kontakt WhatsApp" && chatName != "Grupa WhatsApp" {
+	if chatName != "" && !isPlaceholderChatName(jid, chatName) && !strings.HasPrefix(chatName, "+") {
 		return chatName
 	}
 
+	if username != "" {
+		return "@" + strings.TrimPrefix(username, "@")
+	}
 	if phone != "" {
 		if fp := formatPhoneNumber(phone); fp != "" {
 			return fp
 		}
 	}
-	if username != "" {
-		return "@" + strings.TrimPrefix(username, "@")
+	if chatName != "" && !isPlaceholderChatName(jid, chatName) {
+		return chatName
 	}
 
 	user := strings.Split(strings.Split(jid, "@")[0], ":")[0]
@@ -909,6 +1005,12 @@ func (s *AppStore) ResolveDisplayName(jid string) string {
 		return "Kontakt WhatsApp"
 	}
 	return jid
+}
+
+func (s *AppStore) ResolveDisplayName(jid string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveDisplayNameLocked(jid)
 }
 
 func isDigits(s string) bool {
@@ -1041,9 +1143,11 @@ func (s *AppStore) GetChat(chatJID string) (*Chat, error) {
 	var isGroup, fromMe, archived, pinned int
 	err := s.db.QueryRow(`
 		SELECT jid, name, COALESCE(phone,''), is_group, last_msg_id, last_msg_text, last_msg_ts, last_msg_from_me,
+		       COALESCE(last_msg_sender_jid,''), COALESCE(last_msg_sender_name,''),
 		       unread_count, archived, muted_until, pinned, avatar_path, updated_at
 		FROM chats WHERE jid = ?
 	`, chatJID).Scan(&c.JID, &c.Name, &c.Phone, &isGroup, &c.LastMsgID, &c.LastMsgText, &c.LastMsgTS, &fromMe,
+		&c.LastMsgSenderJID, &c.LastMsgSenderName,
 		&c.UnreadCount, &archived, &c.MutedUntil, &pinned, &c.AvatarPath, &c.UpdatedAt)
 	if err != nil {
 		return nil, err
@@ -1067,12 +1171,13 @@ func (s *AppStore) ListChats(archivedOnly bool, query string) ([]Chat, error) {
 
 	rows, err := s.db.Query(`
 		SELECT jid, name, COALESCE(phone,''), is_group, last_msg_id, last_msg_text, last_msg_ts, last_msg_from_me,
+		       COALESCE(last_msg_sender_jid,''), COALESCE(last_msg_sender_name,''),
 		       unread_count, archived, muted_until, pinned, avatar_path, updated_at
 		FROM chats
-		WHERE archived = ? AND (name LIKE ? OR phone LIKE ? OR jid LIKE ? OR last_msg_text LIKE ?)
+		WHERE archived = ? AND (name LIKE ? OR phone LIKE ? OR jid LIKE ? OR last_msg_text LIKE ? OR last_msg_sender_name LIKE ?)
 		ORDER BY pinned DESC, last_msg_ts DESC, updated_at DESC
 		LIMIT 300
-	`, archVal, q, q, q, q)
+	`, archVal, q, q, q, q, q)
 	if err != nil {
 		return nil, err
 	}
@@ -1083,6 +1188,7 @@ func (s *AppStore) ListChats(archivedOnly bool, query string) ([]Chat, error) {
 		var c Chat
 		var isGroup, fromMe, archived, pinned int
 		if err := rows.Scan(&c.JID, &c.Name, &c.Phone, &isGroup, &c.LastMsgID, &c.LastMsgText, &c.LastMsgTS, &fromMe,
+			&c.LastMsgSenderJID, &c.LastMsgSenderName,
 			&c.UnreadCount, &archived, &c.MutedUntil, &pinned, &c.AvatarPath, &c.UpdatedAt); err == nil {
 			c.IsGroup = isGroup != 0
 			c.LastMsgFromMe = fromMe != 0
@@ -1105,6 +1211,30 @@ func (s *AppStore) ListChats(archivedOnly bool, query string) ([]Chat, error) {
 				}
 			}
 			out = append(out, c)
+		}
+	}
+	rows.Close()
+
+	// Resolve missing/placeholder group last-message sender names AFTER closing rows (MaxOpenConns=1)
+	resolvedSenders := make(map[string]string)
+	for i := range out {
+		c := &out[i]
+		if !c.IsGroup || c.LastMsgFromMe {
+			continue
+		}
+		if c.LastMsgSenderJID != "" && !strings.HasSuffix(c.LastMsgSenderJID, "@g.us") &&
+			(c.LastMsgSenderName == "" || isPlaceholderChatName(c.LastMsgSenderJID, c.LastMsgSenderName) || strings.HasPrefix(c.LastMsgSenderName, "+")) {
+			cand, cached := resolvedSenders[c.LastMsgSenderJID]
+			if !cached {
+				cand = s.resolveDisplayNameLocked(c.LastMsgSenderJID)
+				resolvedSenders[c.LastMsgSenderJID] = cand
+			}
+			if chatNameQuality(c.LastMsgSenderJID, cand) > chatNameQuality(c.LastMsgSenderJID, c.LastMsgSenderName) {
+				c.LastMsgSenderName = cand
+			}
+		}
+		if isPlaceholderChatName(c.LastMsgSenderJID, c.LastMsgSenderName) {
+			c.LastMsgSenderName = ""
 		}
 	}
 	if out == nil {
@@ -1142,6 +1272,22 @@ func (s *AppStore) UpsertMessage(m Message, incrementUnread bool) error {
 			quote_id, quote_sender, quote_text, reactions_json, edited, deleted, ack_status, raw_media_json
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
+			sender_jid = CASE
+				WHEN (messages.sender_jid = '' OR messages.sender_jid LIKE '%@g.us' OR messages.sender_jid LIKE '%@lid')
+				     AND excluded.sender_jid != '' AND excluded.sender_jid NOT LIKE '%@g.us' THEN excluded.sender_jid
+				ELSE messages.sender_jid
+			END,
+			sender_name = CASE
+				WHEN excluded.sender_name != ''
+				     AND excluded.sender_name != 'Kontakt WhatsApp' AND excluded.sender_name != 'Grupa WhatsApp'
+				     AND excluded.sender_name != 'WhatsApp Contact' AND excluded.sender_name != 'WhatsApp Group'
+				     AND (messages.sender_name = '' OR messages.sender_name = messages.sender_jid
+				          OR messages.sender_name = 'Kontakt WhatsApp' OR messages.sender_name = 'Grupa WhatsApp'
+				          OR messages.sender_name = 'WhatsApp Contact' OR messages.sender_name = 'WhatsApp Group'
+				          OR (messages.sender_name LIKE '+%' AND excluded.sender_name NOT LIKE '+%'))
+				THEN excluded.sender_name
+				ELSE messages.sender_name
+			END,
 			body = CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
 			caption = CASE WHEN excluded.caption != '' THEN excluded.caption ELSE messages.caption END,
 			media_path = CASE WHEN excluded.media_path != '' THEN excluded.media_path ELSE messages.media_path END,
@@ -1164,24 +1310,33 @@ func (s *AppStore) UpsertMessage(m Message, incrementUnread bool) error {
 		chatName = m.SenderName
 	}
 
+	lastSenderJID := ""
+	lastSenderName := ""
+	if !m.FromMe {
+		lastSenderJID = m.SenderJID
+		lastSenderName = m.SenderName
+	}
+
 	unreadDelta := 0
 	if incrementUnread && exists == 0 && !m.FromMe {
 		unreadDelta = 1
 	}
 
 	_, err = s.db.Exec(`
-		INSERT INTO chats (jid, name, is_group, last_msg_id, last_msg_text, last_msg_ts, last_msg_from_me, unread_count, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO chats (jid, name, is_group, last_msg_id, last_msg_text, last_msg_ts, last_msg_from_me, last_msg_sender_jid, last_msg_sender_name, unread_count, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(jid) DO UPDATE SET
 			name = CASE WHEN chats.name = '' AND excluded.name != '' THEN excluded.name ELSE chats.name END,
 			last_msg_id = CASE WHEN excluded.last_msg_ts >= chats.last_msg_ts THEN excluded.last_msg_id ELSE chats.last_msg_id END,
 			last_msg_text = CASE WHEN excluded.last_msg_ts >= chats.last_msg_ts THEN excluded.last_msg_text ELSE chats.last_msg_text END,
 			last_msg_ts = CASE WHEN excluded.last_msg_ts >= chats.last_msg_ts THEN excluded.last_msg_ts ELSE chats.last_msg_ts END,
 			last_msg_from_me = CASE WHEN excluded.last_msg_ts >= chats.last_msg_ts THEN excluded.last_msg_from_me ELSE chats.last_msg_from_me END,
+			last_msg_sender_jid = CASE WHEN excluded.last_msg_ts >= chats.last_msg_ts THEN excluded.last_msg_sender_jid ELSE chats.last_msg_sender_jid END,
+			last_msg_sender_name = CASE WHEN excluded.last_msg_ts >= chats.last_msg_ts THEN excluded.last_msg_sender_name ELSE chats.last_msg_sender_name END,
 			unread_count = chats.unread_count + ?,
 			archived = CASE WHEN ? > 0 THEN 0 ELSE chats.archived END,
 			updated_at = excluded.updated_at
-	`, m.ChatJID, chatName, boolToInt(isGroup), m.ID, preview, m.Timestamp, boolToInt(m.FromMe), unreadDelta, time.Now().Unix(), unreadDelta, unreadDelta)
+	`, m.ChatJID, chatName, boolToInt(isGroup), m.ID, preview, m.Timestamp, boolToInt(m.FromMe), lastSenderJID, lastSenderName, unreadDelta, time.Now().Unix(), unreadDelta, unreadDelta)
 	return err
 }
 
@@ -1264,6 +1419,28 @@ func (s *AppStore) ListMessages(chatJID string, limit int, beforeTS int64) ([]Me
 		m, err := scanMessage(rows)
 		if err == nil {
 			desc = append(desc, m)
+		}
+	}
+	rows.Close()
+
+	// Resolve missing/placeholder group sender names AFTER closing rows (MaxOpenConns=1)
+	if strings.HasSuffix(chatJID, "@g.us") {
+		resolvedSenders := make(map[string]string)
+		for i := range desc {
+			m := &desc[i]
+			if m.FromMe || m.SenderJID == "" || strings.HasSuffix(m.SenderJID, "@g.us") {
+				continue
+			}
+			if m.SenderName == "" || isPlaceholderChatName(m.SenderJID, m.SenderName) || strings.HasPrefix(m.SenderName, "+") {
+				cand, cached := resolvedSenders[m.SenderJID]
+				if !cached {
+					cand = s.resolveDisplayNameLocked(m.SenderJID)
+					resolvedSenders[m.SenderJID] = cand
+				}
+				if chatNameQuality(m.SenderJID, cand) > chatNameQuality(m.SenderJID, m.SenderName) {
+					m.SenderName = cand
+				}
+			}
 		}
 	}
 	// Reverse to chronological ascending

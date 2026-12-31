@@ -10,6 +10,13 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ## What's New
 
+### `v0.1.9` — microSD Card File Reading Support & Group Chat Names, Usernames & Mentions
+
+- **microSD Card Support for Reading & Attaching Files:** Added automatic detection of mounted Sailfish OS microSD volumes (`/proc/mounts`, `/run/media/<user>/...`, `/media/sdcard/...`) in `python/fishwhatsapp_bridge.py` (`os.scandir` for fast directory browsing and symlink deduplication) and added a quick storage switcher bar (**Internal** / **microSD**), one-tap parent folder (`..`) navigation, and expanded media format filters in `SafeFilePickerPage.qml` so photos, videos, audio, and documents can be picked and sent directly from microSD cards.
+- **Individual Sender Names & Usernames on Chat List and Inside Group Chats:**
+  - **Chat list (`MainPage.qml`):** Group chat previews now display the individual sender name (`Name: message`) and show who is typing/recording (`Name typing…`), while unnamed groups automatically display their members' names / `@usernames` instead of a generic `WhatsApp Group` label.
+  - **Inside group chats (`ConversationPage.qml`, `daemon/wa.go`, `daemon/store.go`):** Fixed `HistorySync` participant extraction (`WebMessageInfo.Participant`), prevented placeholder `WhatsApp Contact` labels from discarding `PushName` on `@lid` senders, added automatic `LID ↔ PN` and `@username` ingestion from group participant rosters, resolved raw `@<id>` mentions to `@Name` / `@username` in messages, captions, and quoted replies, added a group member summary subtitle in the conversation header, and improved per-sender color-coded labels inside message bubbles.
+
 ### `v0.1.8` — Duplicate Conversation Deduplication & Full Local Data Reset
 
 - **Automatic LID / Phone-Number Conversation Deduplication:** Canonicalizes 1:1 WhatsApp JIDs (`@lid`, legacy `@c.us`, and `:device` suffixes) to a single canonical `@s.whatsapp.net` thread across history sync, incoming/outgoing messages, receipts, typing indicators, and avatars, and automatically merges any pre-existing duplicate conversations in `app.db` without losing messages, media, or contact names.
@@ -76,7 +83,16 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ## Installation
 
-### Option 1: From GitHub Release (on-device, no Go required)
+### Option 1: Sailfish OS `aarch64` RPM Package (Recommended)
+
+Download `harbour-fishwhatsapp-0.1.9-1.aarch64.rpm` and `harbour-fishwhatsapp-0.1.9-1.aarch64.rpm.sha256` from the [Releases](https://github.com/ihusky02/FishWhatsApp/releases) page, verify the checksum, and install:
+
+```bash
+sha256sum -c harbour-fishwhatsapp-0.1.9-1.aarch64.rpm.sha256
+devel-su pkcon install-local harbour-fishwhatsapp-0.1.9-1.aarch64.rpm
+```
+
+### Option 2: From GitHub Release tarball (on-device, no Go required)
 
 Download `FishWhatsApp-v0.1.4.tar.gz` and `FishWhatsApp-v0.1.4.tar.gz.sha256` from the Releases page, verify the checksum, and install:
 
@@ -87,7 +103,7 @@ cd FishWhatsApp-v0.1.4
 devel-su ./install.sh --local
 ```
 
-### Option 2: Build & deploy from source over SSH
+### Option 3: Build & deploy from source over SSH
 
 ```bash
 ./install.sh root@<PHONE_IP>

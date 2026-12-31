@@ -49,6 +49,8 @@ Page {
                     if (cur.last_msg_text !== item.last_msg_text) chatsModel.setProperty(i, "last_msg_text", item.last_msg_text)
                     if (cur.last_msg_ts !== item.last_msg_ts) chatsModel.setProperty(i, "last_msg_ts", item.last_msg_ts)
                     if (cur.last_msg_from_me !== item.last_msg_from_me) chatsModel.setProperty(i, "last_msg_from_me", item.last_msg_from_me)
+                    if (cur.last_msg_sender_jid !== item.last_msg_sender_jid) chatsModel.setProperty(i, "last_msg_sender_jid", item.last_msg_sender_jid || "")
+                    if (cur.last_msg_sender_name !== item.last_msg_sender_name) chatsModel.setProperty(i, "last_msg_sender_name", item.last_msg_sender_name || "")
                     if (cur.unread_count !== item.unread_count) chatsModel.setProperty(i, "unread_count", item.unread_count)
                     if (cur.pinned !== item.pinned) chatsModel.setProperty(i, "pinned", item.pinned)
                     if (cur.archived !== item.archived) chatsModel.setProperty(i, "archived", item.archived)
@@ -399,9 +401,12 @@ Page {
                     Label {
                         width: parent.width
                         property string typingStr: mainPage.typingRev >= 0 ? appWindow.typingTextFor(model.jid) : ""
+                        property string senderPrefix: model.last_msg_from_me
+                                                      ? appWindow.tr("you_prefix")
+                                                      : ((model.is_group && model.last_msg_sender_name) ? (model.last_msg_sender_name + ": ") : "")
                         text: typingStr !== ""
                               ? typingStr
-                              : ((model.last_msg_from_me ? appWindow.tr("you_prefix") : "") + (model.last_msg_text || ""))
+                              : (senderPrefix + (model.last_msg_text || ""))
                         font.pixelSize: Theme.fontSizeSmall
                         font.italic: typingStr !== ""
                         color: typingStr !== "" ? "#25D366" : Theme.secondaryColor

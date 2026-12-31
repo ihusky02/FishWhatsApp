@@ -10,7 +10,7 @@ import "cover"
 ApplicationWindow {
     id: appWindow
 
-    property string appVersion: "0.1.8"
+    property string appVersion: "0.1.9"
     property string uiLang: Helpers.normalizeLang(Qt.locale().name)
     property string clientLocale: uiLang === "pl" ? "pl-PL" : "en-US"
     property string daemonUrl: "http://127.0.0.1:18745"
@@ -90,6 +90,7 @@ ApplicationWindow {
 
     // Signals for pages to react immediately
     signal chatsChanged()
+    signal namesRefreshed()
     signal messageReceived(var msg)
     signal messageUpdated(var patch)
     signal statusesChanged()
@@ -281,6 +282,9 @@ ApplicationWindow {
             qrSeq += 1
         } else if (t === "chat_updated") {
             chatsChanged()
+            if (d && (d.names_refreshed || d.sync || d.deduplicated)) {
+                namesRefreshed()
+            }
         } else if (t === "message") {
             messageReceived(d)
             chatsChanged()
@@ -322,13 +326,20 @@ ApplicationWindow {
     function typingTextFor(chatJid) {
         var info = typingMap[chatJid]
         if (!info) return ""
+        var action = ""
         if (info.state === "recording") {
-            return tr("typing_recording")
+            action = tr("typing_recording")
+        } else if (info.state === "composing") {
+            action = tr("typing_composing")
+        } else {
+            return ""
         }
-        if (info.state === "composing") {
-            return tr("typing_composing")
+        if (chatJid && chatJid.indexOf("@g.us") > 0 && info.sender_name &&
+            info.sender_name !== "Kontakt WhatsApp" && info.sender_name !== "Grupa WhatsApp" &&
+            info.sender_name !== "WhatsApp Contact" && info.sender_name !== "WhatsApp Group") {
+            return info.sender_name + " " + action
         }
-        return ""
+        return action
     }
 
     // === Floating Error Toast Overlay ===

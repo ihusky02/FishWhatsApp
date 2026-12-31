@@ -95,6 +95,76 @@ class FishWhatsAppStabilityTests(unittest.TestCase):
         self.assertIn("clear_all_data_reset", i18n_js)
         self.assertIn("clearing_all_data_remorse", i18n_js)
 
+    def test_detect_microsd_mounts_parses_proc_mounts_and_deduplicates(self):
+        mod = _load_bridge()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sd_real = root / "run" / "media" / "defaultuser" / "My SD Card"
+            sd_real.mkdir(parents=True)
+            sd_link_base = root / "media" / "sdcard"
+            sd_link_base.mkdir(parents=True)
+            sd_link = sd_link_base / "My SD Card"
+            sd_link.symlink_to(sd_real)
+
+            proc_mounts = root / "proc_mounts"
+            esc_real = str(sd_real).replace(" ", "\\040")
+            esc_link = str(sd_link).replace(" ", "\\040")
+            proc_mounts.write_text(
+                "\n".join([
+                    "tmpfs /run/media/defaultuser/tmpvol tmpfs rw 0 0",
+                    f"/dev/mmcblk1p1 {esc_real} exfat rw 0 0",
+                    f"/dev/mmcblk1p1 {esc_link} exfat rw 0 0",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(mod, "_is_removable_mount_path", side_effect=lambda p, u: "media" in p):
+                mounts = mod.detect_microsd_mounts(proc_mounts_path=str(proc_mounts), scan_bases=[])
+            self.assertEqual(len(mounts), 1)
+            self.assertEqual(mounts[0]["name"], "My SD Card")
+            self.assertEqual(mounts[0]["path"], str(sd_real))
+
+    def test_list_directory_reads_files_from_microsd_and_filters_media(self):
+        mod = _load_bridge()
+        with tempfile.TemporaryDirectory() as tmp:
+            sd_root = Path(tmp) / "SD_64GB"
+            dcim = sd_root / "DCIM"
+            dcim.mkdir(parents=True)
+            (sd_root / ".Trash-1000").mkdir()
+            (dcim / "holiday.JPG").write_bytes(b"jpegdata")
+            (dcim / "clip.mp4").write_bytes(b"videodata")
+            (dcim / "notes.pdf").write_bytes(b"pdfdata")
+
+            fake_mounts = [{"name": "SD_64GB", "path": str(sd_root), "free_bytes": 1000, "total_bytes": 2000}]
+            with mock.patch.object(mod, "detect_microsd_mounts", return_value=fake_mounts):
+                res_root = mod.list_directory("sdcard", mode="all")
+                self.assertTrue(res_root["ok"])
+                self.assertEqual(res_root["path"], str(sd_root))
+                self.assertEqual(res_root["parent"], "")
+                names = [e["name"] for e in res_root["entries"]]
+                self.assertEqual(names, ["DCIM"])
+
+                res_img = mod.list_directory(str(dcim), mode="image")
+                self.assertTrue(res_img["ok"])
+                self.assertEqual(res_img["parent"], str(sd_root))
+                self.assertEqual([e["name"] for e in res_img["entries"]], ["holiday.JPG"])
+
+                res_all = mod.list_directory(str(dcim), mode="all")
+                self.assertEqual(sorted(e["name"] for e in res_all["entries"]), ["clip.mp4", "holiday.JPG", "notes.pdf"])
+
+    def test_ui_wires_microsd_picker_and_group_sender_names(self):
+        picker_qml = (ROOT / "qml" / "pages" / "SafeFilePickerPage.qml").read_text(encoding="utf-8")
+        self.assertIn("sdcardMounts", picker_qml)
+        self.assertIn("storage_sdcard", picker_qml)
+
+        main_qml = (ROOT / "qml" / "pages" / "MainPage.qml").read_text(encoding="utf-8")
+        self.assertIn("last_msg_sender_name", main_qml)
+
+        conv_qml = (ROOT / "qml" / "pages" / "ConversationPage.qml").read_text(encoding="utf-8")
+        self.assertIn("groupMembersSummary", conv_qml)
+        self.assertIn("senderNameColor", conv_qml)
+        self.assertIn("onNamesRefreshed", conv_qml)
+
 
 if __name__ == "__main__":
     unittest.main()

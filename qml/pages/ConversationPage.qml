@@ -22,6 +22,8 @@ Page {
 
     property string editingMsgId: ""
     property string subtitleText: ""
+    property string groupMembersSummary: ""
+    readonly property bool groupChat: isGroup || chatJid.indexOf("@g.us") > 0
 
     property bool recordingVoice: false
     property int recordSeconds: 0
@@ -60,8 +62,8 @@ Page {
             subtitleText = t
             return
         }
-        if (isGroup) {
-            subtitleText = appWindow.tr("whatsapp_group")
+        if (groupChat) {
+            subtitleText = groupMembersSummary !== "" ? groupMembersSummary : appWindow.tr("whatsapp_group")
             return
         }
         var p = appWindow.presenceMap[chatJid]
@@ -160,10 +162,39 @@ Page {
         appWindow.apiCall("send_text", [chatJid, txt, qid])
     }
 
+    function refreshMessageNames() {
+        if (!groupChat || msgModel.count === 0) return
+        appWindow.apiCall("list_messages", [chatJid, 100, 0], function(res) {
+            if (!res || !res.ok || !res.messages) return
+            var byId = {}
+            for (var i = 0; i < res.messages.length; i++) {
+                byId[res.messages[i].id] = res.messages[i]
+            }
+            for (var j = 0; j < msgModel.count; j++) {
+                var row = msgModel.get(j)
+                var fresh = byId[row.id]
+                if (!fresh) continue
+                if (fresh.sender_name && fresh.sender_name !== row.sender_name) {
+                    msgModel.setProperty(j, "sender_name", fresh.sender_name)
+                }
+                if (fresh.sender_jid && fresh.sender_jid !== row.sender_jid) {
+                    msgModel.setProperty(j, "sender_jid", fresh.sender_jid)
+                }
+                if (fresh.quote_sender && fresh.quote_sender !== row.quote_sender) {
+                    msgModel.setProperty(j, "quote_sender", fresh.quote_sender)
+                }
+            }
+        })
+    }
+
     function openPicker(mode) {
         var p = pageStack.push(Qt.resolvedUrl("SafeFilePickerPage.qml"), { mode: mode })
         p.fileSelected.connect(function(filePath) {
-            appWindow.apiCall("send_media", [convPage.chatJid, filePath, mode === "all" ? "" : mode, "", 0, false])
+            appWindow.apiCall("send_media", [convPage.chatJid, filePath, mode === "all" ? "" : mode, "", 0, false], function(res) {
+                if (res && !res.ok && res.error) {
+                    appWindow.showError(res.error)
+                }
+            })
         })
     }
 
@@ -203,6 +234,21 @@ Page {
             if (res && res.ok && res.info) {
                 if (res.info.phone) convPage.chatPhone = res.info.phone
                 if (res.info.name && res.info.name !== convPage.chatJid) convPage.chatName = res.info.name
+                if (res.info.participants && res.info.participants.length > 0) {
+                    var names = []
+                    var seen = {}
+                    for (var i = 0; i < res.info.participants.length; i++) {
+                        var pn = res.info.participants[i].name || ""
+                        if (!pn || pn === "Kontakt WhatsApp" || pn === "WhatsApp Contact" || seen[pn]) continue
+                        seen[pn] = true
+                        names.push(pn)
+                    }
+                    if (names.length > 5) {
+                        convPage.groupMembersSummary = names.slice(0, 5).join(", ") + "…"
+                    } else if (names.length > 0) {
+                        convPage.groupMembersSummary = names.join(", ")
+                    }
+                }
             }
             updateSubtitle()
         })
@@ -253,6 +299,9 @@ Page {
         }
         onPresenceChanged: {
             if (jid === convPage.chatJid) updateSubtitle()
+        }
+        onNamesRefreshed: {
+            if (convPage.groupChat) convPage.refreshMessageNames()
         }
     }
 
@@ -468,7 +517,15 @@ Page {
                 property bool fullBubbleW: (model.quote_id !== "" || model.msg_type !== "text") && !model.deleted
                 width: fullBubbleW
                        ? (maxContentW + Theme.paddingMedium * 2)
-                       : Math.min(maxContentW + Theme.paddingMedium * 2, Math.max(Theme.dp(150), bodyLabel.implicitWidth + Theme.paddingMedium * 2, metaRow.implicitWidth + Theme.paddingMedium * 2))
+                       : Math.min(
+                             maxContentW + Theme.paddingMedium * 2,
+                             Math.max(
+                                 Theme.dp(150),
+                                 senderLabel.visible ? (senderLabel.implicitWidth + Theme.paddingMedium * 2) : 0,
+                                 bodyLabel.implicitWidth + Theme.paddingMedium * 2,
+                                 metaRow.implicitWidth + Theme.paddingMedium * 2
+                             )
+                         )
                 height: bubbleCol.implicitHeight + metaRow.implicitHeight + Theme.paddingMedium * 1.8
                 radius: Theme.paddingMedium
                 anchors {
@@ -493,11 +550,14 @@ Page {
 
                     // Group sender name
                     Label {
-                        visible: convPage.isGroup && !model.from_me && model.sender_name !== ""
+                        id: senderLabel
+                        visible: convPage.groupChat && !model.from_me && model.sender_name !== ""
+                        width: Math.min(bubbleRect.maxContentW, implicitWidth)
                         text: model.sender_name
                         font.pixelSize: Theme.fontSizeExtraSmall
                         font.bold: true
-                        color: "#25D366"
+                        color: Helpers.senderNameColor(model.sender_jid || model.sender_name)
+                        truncationMode: TruncationMode.Fade
                     }
 
                     // Quoted reply box
