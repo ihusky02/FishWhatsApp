@@ -10,11 +10,11 @@ import "cover"
 ApplicationWindow {
     id: appWindow
 
-    property string appVersion: "0.1.6"
+    property string appVersion: "0.1.7"
     property string uiLang: Helpers.normalizeLang(Qt.locale().name)
     property string clientLocale: uiLang === "pl" ? "pl-PL" : "en-US"
     property string daemonUrl: "http://127.0.0.1:18745"
-    property string dataDir: "/home/defaultuser/.local/share/harbour-fishwhatsapp"
+    property string dataDir: ""
 
     function tr(key, vars) {
         return Helpers.tr(uiLang, key, vars)
@@ -137,6 +137,9 @@ ApplicationWindow {
                 })
                 call("fishwhatsapp_bridge.init_bridge", [], function(res) {
                     appWindow.bridgeReady = true
+                    if (res && res.data_dir) {
+                        appWindow.dataDir = String(res.data_dir)
+                    }
                     if (res && res.locale) {
                         if (res.locale.lang) appWindow.uiLang = Helpers.normalizeLang(res.locale.lang)
                         if (res.locale.bcp47) appWindow.clientLocale = res.locale.bcp47
@@ -307,12 +310,12 @@ ApplicationWindow {
     }
 
     function mediaUrl(relPath) {
-        if (!relPath) return ""
+        if (!relPath || !dataDir) return ""
         return "file://" + dataDir + "/media/" + relPath
     }
 
     function avatarUrl(relPath) {
-        if (!relPath) return ""
+        if (!relPath || !dataDir) return ""
         return "file://" + dataDir + "/avatars/" + relPath
     }
 

@@ -170,6 +170,27 @@ def _py_tr(en_str, pl_str):
 
 # === Daemon Lifecycle & SSE Event Stream ===
 # Ensures harbour-fishwhatsappd is running and subscribes to its Server-Sent Events stream for QML.
+def _read_daemon_log_hint():
+    """Return the last non-empty diagnostic line from daemon.log (tail-read only)."""
+    log_path = os.path.join(DATA_DIR, "daemon.log")
+    try:
+        if not os.path.isfile(log_path):
+            return ""
+        size = os.path.getsize(log_path)
+        read_len = min(size, 4096)
+        with open(log_path, "rb") as fh:
+            if size > read_len:
+                fh.seek(size - read_len)
+            chunk = fh.read(read_len).decode("utf-8", errors="replace")
+        for line in reversed(chunk.splitlines()):
+            cleaned = line.strip()
+            if cleaned:
+                return cleaned[-180:]
+    except OSError:
+        pass
+    return ""
+
+
 def ensure_daemon():
     """Ensure harbour-fishwhatsappd is running locally."""
     res = _request("GET", "/api/health", timeout=2)
@@ -196,26 +217,46 @@ def ensure_daemon():
 
     # Direct fallback launch
     daemon_bin = "/usr/bin/harbour-fishwhatsappd"
-    if os.path.exists(daemon_bin):
-        try:
-            os.makedirs(DATA_DIR, exist_ok=True)
-            log_file = open(os.path.join(DATA_DIR, "daemon.log"), "a")
-            subprocess.Popen(
+    if not os.path.exists(daemon_bin):
+        return {
+            "ok": False,
+            "error": _py_tr(
+                f"Daemon binary missing ({daemon_bin}). Please reinstall FishWhatsApp.",
+                f"Brak pliku binarnego demona ({daemon_bin}). Zainstaluj FishWhatsApp ponownie.",
+            ),
+        }
+
+    proc = None
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(os.path.join(DATA_DIR, "daemon.log"), "a", encoding="utf-8") as log_file:
+            proc = subprocess.Popen(
                 [daemon_bin],
                 stdout=log_file,
                 stderr=log_file,
                 start_new_session=True,
             )
-        except Exception as e:
-            return {"ok": False, "error": _py_tr(f"Failed to start daemon: {e}", f"Nie udało się uruchomić demona: {e}")}
+    except Exception as e:
+        return {"ok": False, "error": _py_tr(f"Failed to start daemon: {e}", f"Nie udało się uruchomić demona: {e}")}
 
-    for _ in range(15):
+    # Wait up to ~10.5s (handles slower first-boot SQLite migrations) while aborting early on immediate crash
+    for _ in range(30):
         time.sleep(0.35)
         res = _request("GET", "/api/health", timeout=2)
         if res.get("ok"):
             return res
+        if proc is not None and proc.poll() is not None:
+            break
 
-    return {"ok": False, "error": _py_tr("Daemon harbour-fishwhatsappd is not responding", "Demon harbour-fishwhatsappd nie odpowiada")}
+    hint = _read_daemon_log_hint()
+    exit_note = f" (exit {proc.returncode})" if (proc is not None and proc.returncode is not None) else ""
+    base_err = _py_tr(
+        f"Daemon harbour-fishwhatsappd is not responding{exit_note}",
+        f"Demon harbour-fishwhatsappd nie odpowiada{exit_note}",
+    )
+    if hint:
+        base_err = f"{base_err}: {hint}"
+    return {"ok": False, "error": base_err}
 
 
 def _sse_loop():
@@ -247,6 +288,7 @@ def init_bridge():
     health = ensure_daemon()
     if isinstance(health, dict):
         health["locale"] = detect_system_locale()
+        health["data_dir"] = DATA_DIR
     with _sse_lock:
         if not _sse_started:
             _sse_started = True
@@ -268,11 +310,27 @@ def get_state():
 
 
 def start_qr():
+    res = _request("POST", "/api/pair/qr", {})
+    if res.get("ok"):
+        return res
+    # Auto-recover if the daemon was not running or still starting up
+    health = ensure_daemon()
+    if not health.get("ok"):
+        return health
     return _request("POST", "/api/pair/qr", {})
 
 
 def pair_phone(phone):
-    return _request("POST", "/api/pair/phone", {"phone": str(phone)}, timeout=30)
+    res = _request("POST", "/api/pair/phone", {"phone": str(phone)}, timeout=30)
+    if res.get("ok"):
+        return res
+    health = _request("GET", "/api/health", timeout=2)
+    if not health.get("ok"):
+        health = ensure_daemon()
+        if not health.get("ok"):
+            return health
+        return _request("POST", "/api/pair/phone", {"phone": str(phone)}, timeout=30)
+    return res
 
 
 def reconnect():

@@ -8,9 +8,9 @@ Type=simple
 ExecStart=/usr/bin/harbour-fishwhatsappd
 Restart=on-failure
 RestartSec=5
-Environment=HOME=/home/defaultuser
-Environment=XDG_RUNTIME_DIR=/run/user/100000
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket
+Environment=HOME=%h
+Environment=XDG_RUNTIME_DIR=%t
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/dbus/user_bus_socket
 Environment=WAYLAND_DISPLAY=../../display/wayland-0
 Environment=QT_QPA_PLATFORM=wayland
 

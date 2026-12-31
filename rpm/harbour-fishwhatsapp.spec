@@ -4,7 +4,7 @@
 
 Name:       harbour-fishwhatsapp
 Summary:    Native Sailfish OS WhatsApp client with VoIP audio & video calling
-Version:    %{?_pkg_version:%{_pkg_version}}%{!?_pkg_version:0.1.6}
+Version:    %{?_pkg_version:%{_pkg_version}}%{!?_pkg_version:0.1.7}
 Release:    1
 License:    MIT
 URL:        https://github.com/ihusky02/FishWhatsApp

@@ -10,6 +10,10 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ## What's New
 
+### `v0.1.7` — Stability Improvements & Bug Fixes
+
+- **General stability improvements and fixes for reported issues:** Improved background daemon startup reliability across Sailfish OS user environments (`defaultuser` and `nemo`), added automatic daemon recovery when generating a QR code or pairing code, and surfaced clearer diagnostic feedback when the daemon fails to start.
+
 ### `v0.1.6` — Light Ambience Contrast, Brighter Composer & Cleaner Updates
 
 - **Light Ambience (Snow White / Airy) & Dark Ambience Contrast:** Updated the conversation screen, message composer bar, text input field, and adjacent attachment/microphone/send buttons to adapt cleanly to Sailfish OS light (`Theme.DarkOnLight`) and dark ambiences with crisp, readable icons and text.

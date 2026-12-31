@@ -10,7 +10,21 @@ Page {
     // Tracks whether QR or phone-number pairing is selected along with request progress and error messages.
     property bool usePhoneMode: false
     property bool requestingCode: false
+    property bool requestingQr: false
     property string errorText: ""
+
+    function triggerQrRefresh() {
+        if (requestingQr) return
+        requestingQr = true
+        errorText = ""
+        appWindow.lastError = ""
+        appWindow.apiCall("start_qr", [], function(res) {
+            requestingQr = false
+            if (!res || !res.ok) {
+                errorText = (res && res.error) ? String(res.error) : appWindow.tr("daemon_error")
+            }
+        })
+    }
 
     allowedOrientations: Orientation.All
 
@@ -23,7 +37,7 @@ Page {
         PullDownMenu {
             MenuItem {
                 text: appWindow.tr("refresh_qr")
-                onClicked: appWindow.apiCall("start_qr", [])
+                onClicked: pairingPage.triggerQrRefresh()
             }
             MenuItem {
                 text: appWindow.tr("settings")
@@ -52,7 +66,7 @@ Page {
                     highlighted: !usePhoneMode
                     onClicked: {
                         usePhoneMode = false
-                        if (!appWindow.qrCode) appWindow.apiCall("start_qr", [])
+                        if (!appWindow.qrCode) pairingPage.triggerQrRefresh()
                     }
                 }
                 Button {
@@ -103,7 +117,8 @@ Page {
                 Button {
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: appWindow.tr("generate_new_qr")
-                    onClicked: appWindow.apiCall("start_qr", [])
+                    enabled: !pairingPage.requestingQr
+                    onClicked: pairingPage.triggerQrRefresh()
                 }
             }
 
