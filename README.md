@@ -10,6 +10,17 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ## What's New
 
+### `v0.1.10` — Direct Camera Capture (`+` Menu), Wi-Fi VoIP Earpiece Fix & Local API Hardening
+
+- **New `+` Composer Menu & Direct Sailfish OS Camera Integration (`ConversationPage.qml`, `fishwhatsapp_bridge.py`, `daemon/wa.go`):**
+  - Replaced the paperclip icon in conversations with a **`+`** action drawer providing **Insert attachment** (existing file picker with microSD support), **Take photo (rear camera)** (`com.jolla.camera.ui.showViewfinder`), and **Take photo (front camera)** (`com.jolla.camera.ui.showFrontViewfinder(true)`).
+  - Automatically detects the newly snapped photo from the default Sailfish OS Camera app (`~/Pictures/Camera` and mounted microSD camera folders), returns to FishWhatsApp with a thumbnail preview and optional caption, keeps the sent photo visible inside the chat bubble, and immediately deletes the original camera capture from `~/Pictures/Camera` along with any freedesktop/Sailfish Gallery thumbnail cache entries (`0600` private app media storage, QML `cache: false`).
+- **Wi-Fi VoIP Earpiece Audio Routing Fix (`daemon/voip.go`, `daemon/notify.go`, `daemon/wa.go`):**
+  - Added an event-driven PulseAudio route guard (`pactl subscribe` active only during calls/ringback, 80 ms debounce) and active-port verification after stream startup so Sailfish OHM / `module-policy-enforcement` (`ihf` `delayed_port_change` triggered on fast Wi-Fi call setup, ringtone teardown, or system sounds) can no longer leave `sink.primary_output` stuck on `output-speaker` when in earpiece mode.
+  - Suppressed audible NGFD IM notification feedback during active VoIP calls (`NotifyMessageSilentWithCount`) so incoming messages mid-call never hijack the handset earpiece back to speakerphone.
+- **Zero-Friction Local API & Process Hardening (`daemon/api.go`, `daemon/main.go`, `daemon/hardening_linux.go`):**
+  - Enforced a random 256-bit per-session loopback auth token (`api.token`, `0600`) via `X-FishWhatsApp-Token` across REST, SSE, and media endpoints, blocked non-loopback `Host` headers and cross-origin `Origin` headers, tightened app data directory permissions to `0700`/`0600`, and enabled Linux `prctl(PR_SET_DUMPABLE, 0)` on the daemon process.
+
 ### `v0.1.9` — microSD Card File Reading Support & Group Chat Names, Usernames & Mentions
 
 - **microSD Card Support for Reading & Attaching Files:** Added automatic detection of mounted Sailfish OS microSD volumes (`/proc/mounts`, `/run/media/<user>/...`, `/media/sdcard/...`) in `python/fishwhatsapp_bridge.py` (`os.scandir` for fast directory browsing and symlink deduplication) and added a quick storage switcher bar (**Internal** / **microSD**), one-tap parent folder (`..`) navigation, and expanded media format filters in `SafeFilePickerPage.qml` so photos, videos, audio, and documents can be picked and sent directly from microSD cards.
@@ -85,11 +96,11 @@ Native WhatsApp client for **Sailfish OS** (`aarch64`, tested on Fairphone 5) wi
 
 ### Option 1: Sailfish OS `aarch64` RPM Package (Recommended)
 
-Download `harbour-fishwhatsapp-0.1.9-1.aarch64.rpm` and `harbour-fishwhatsapp-0.1.9-1.aarch64.rpm.sha256` from the [Releases](https://github.com/ihusky02/FishWhatsApp/releases) page, verify the checksum, and install:
+Download `harbour-fishwhatsapp-0.1.10-1.aarch64.rpm` and `harbour-fishwhatsapp-0.1.10-1.aarch64.rpm.sha256` from the [Releases](https://github.com/ihusky02/FishWhatsApp/releases) page, verify the checksum, and install:
 
 ```bash
-sha256sum -c harbour-fishwhatsapp-0.1.9-1.aarch64.rpm.sha256
-devel-su pkcon install-local harbour-fishwhatsapp-0.1.9-1.aarch64.rpm
+sha256sum -c harbour-fishwhatsapp-0.1.10-1.aarch64.rpm.sha256
+devel-su pkcon install-local harbour-fishwhatsapp-0.1.10-1.aarch64.rpm
 ```
 
 ### Option 2: From GitHub Release tarball (on-device, no Go required)

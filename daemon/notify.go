@@ -113,13 +113,15 @@ func (n *Notifier) resetSystemConn() {
 // === Incoming Message Notifications ===
 // Posts persistent, per-chat grouped Sailfish OS IM notifications with NGFD sound, LED, and vibration hints.
 func buildMessageNotificationHints(chatJID, title, body string, unreadCount int, now time.Time) map[string]dbus.Variant {
+	return buildMessageNotificationHintsEx(chatJID, title, body, unreadCount, now, false)
+}
+
+func buildMessageNotificationHintsEx(chatJID, title, body string, unreadCount int, now time.Time, silent bool) map[string]dbus.Variant {
 	if unreadCount < 1 {
 		unreadCount = 1
 	}
-	return map[string]dbus.Variant{
+	hints := map[string]dbus.Variant{
 		"category":               dbus.MakeVariant("x-nemo.messaging.im"),
-		"x-nemo-feedback":        dbus.MakeVariant(sailfishIMFeedback),
-		"x-nemo-display-on":      dbus.MakeVariant(true),
 		"x-nemo-priority":        dbus.MakeVariant(int32(120)),
 		"x-nemo-timestamp":       dbus.MakeVariant(now.UTC().Format(time.RFC3339)),
 		"x-nemo-item-count":      dbus.MakeVariant(int32(unreadCount)),
@@ -130,6 +132,11 @@ func buildMessageNotificationHints(chatJID, title, body string, unreadCount int,
 		"x-nemo-user-removable":  dbus.MakeVariant(true),
 		"urgency":                dbus.MakeVariant(byte(1)),
 	}
+	if !silent {
+		hints["x-nemo-feedback"] = dbus.MakeVariant(sailfishIMFeedback)
+		hints["x-nemo-display-on"] = dbus.MakeVariant(true)
+	}
+	return hints
 }
 
 func (n *Notifier) NotifyMessage(chatJID, title, body string) {
@@ -137,6 +144,14 @@ func (n *Notifier) NotifyMessage(chatJID, title, body string) {
 }
 
 func (n *Notifier) NotifyMessageWithCount(chatJID, title, body string, unreadCount int) {
+	n.notifyMessageWithCount(chatJID, title, body, unreadCount, false)
+}
+
+func (n *Notifier) NotifyMessageSilentWithCount(chatJID, title, body string, unreadCount int) {
+	n.notifyMessageWithCount(chatJID, title, body, unreadCount, true)
+}
+
+func (n *Notifier) notifyMessageWithCount(chatJID, title, body string, unreadCount int, silent bool) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		title = "FishWhatsApp"
@@ -149,7 +164,7 @@ func (n *Notifier) NotifyMessageWithCount(chatJID, title, body string, unreadCou
 		unreadCount = 1
 	}
 
-	hints := buildMessageNotificationHints(chatJID, title, body, unreadCount, time.Now())
+	hints := buildMessageNotificationHintsEx(chatJID, title, body, unreadCount, time.Now(), silent)
 
 	// Close previous notification for the same chat before posting a fresh one:
 	// keeps Events View tidy (1 grouped card per chat with x-nemo-item-count) while

@@ -3,6 +3,7 @@ package main
 // voip.go - Pure-Go WhatsApp VoIP call manager bridging meowcaller MLow/H.264 streams with Sailfish OS PulseAudio and GStreamer.
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -92,8 +93,10 @@ type VoIPManager struct {
 	remoteJPGSeq  atomic.Uint64
 	mutedFlag     atomic.Bool
 	enabledFlag   atomic.Bool
-	earpieceVol   atomic.Int32
-	speakerVol    atomic.Int32
+	earpieceVol     atomic.Int32
+	speakerVol      atomic.Int32
+	routeMu         sync.Mutex
+	lastPortForceNS atomic.Int64
 }
 
 const (
@@ -878,6 +881,7 @@ func (v *VoIPManager) SetAudioRoute(route string) error {
 	}
 	v.mu.Unlock()
 
+	v.routeMu.Lock()
 	if hasCall {
 		v.enterVoiceCallAudioProfile(port)
 	}
@@ -885,6 +889,7 @@ func (v *VoIPManager) SetAudioRoute(route string) error {
 		v.movePIDToPrimaryOutput(pid, vol)
 	}
 	v.setPulsePortForced(port)
+	v.routeMu.Unlock()
 	v.emit()
 	return nil
 }
@@ -1006,10 +1011,12 @@ func (v *VoIPManager) setPulsePortForced(port string) {
 	if _, err := exec.LookPath("pactl"); err != nil {
 		return
 	}
+	v.lastPortForceNS.Store(time.Now().UnixNano())
 	if port != "output-parking" {
 		_ = pactlCommand("set-sink-port", "sink.primary_output", "output-parking").Run()
 	}
 	v.setPulsePort(port)
+	v.lastPortForceNS.Store(time.Now().UnixNano())
 }
 
 func (v *VoIPManager) setPulseSourcePort(port string) {
@@ -1098,6 +1105,209 @@ func parseSinkInputForPID(output string, pid int) (sinkInputID string, sinkID st
 		}
 	}
 	return "", "", false
+}
+
+// parseSinkActivePort parses `LC_ALL=C pactl list sinks` and returns the Active Port
+// for the named sink (e.g. "sink.primary_output").
+func parseSinkActivePort(output, sinkName string) string {
+	inTarget := false
+	wantName := "Name: " + sinkName
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "Sink #") {
+			inTarget = false
+			continue
+		}
+		if line == wantName {
+			inTarget = true
+			continue
+		}
+		if inTarget && strings.HasPrefix(line, "Active Port: ") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "Active Port: "))
+		}
+	}
+	return ""
+}
+
+// parseSourceActivePort parses `LC_ALL=C pactl list sources` and returns the Active Port
+// for the named source (e.g. "source.primary_input").
+func parseSourceActivePort(output, sourceName string) string {
+	inTarget := false
+	wantName := "Name: " + sourceName
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "Source #") {
+			inTarget = false
+			continue
+		}
+		if line == wantName {
+			inTarget = true
+			continue
+		}
+		if inTarget && strings.HasPrefix(line, "Active Port: ") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "Active Port: "))
+		}
+	}
+	return ""
+}
+
+// shouldTriggerRouteGuard filters `LC_ALL=C pactl subscribe` lines to only audio-route
+// relevant PulseAudio sink/source/card change events (ignoring noisy client/meter updates).
+func shouldTriggerRouteGuard(line string) bool {
+	return strings.Contains(line, "'change' on sink #") ||
+		strings.Contains(line, "'change' on source #") ||
+		strings.Contains(line, "'change' on card #")
+}
+
+func (v *VoIPManager) activePrimaryOutputPort() string {
+	if _, err := exec.LookPath("pactl"); err != nil {
+		return ""
+	}
+	out, err := pactlCommand("list", "sinks").Output()
+	if err != nil {
+		return ""
+	}
+	return parseSinkActivePort(string(out), "sink.primary_output")
+}
+
+func (v *VoIPManager) activePrimaryInputPort() string {
+	if _, err := exec.LookPath("pactl"); err != nil {
+		return ""
+	}
+	out, err := pactlCommand("list", "sources").Output()
+	if err != nil {
+		return ""
+	}
+	return parseSourceActivePort(string(out), "source.primary_input")
+}
+
+// ensureActiveCallRoute verifies that Sailfish OHM / module-policy-enforcement (e.g. `ihf`
+// delayed_port_change from player audio focus, ringtone teardown, or system notifications)
+// has not flipped sink.primary_output back to output-speaker while a call is in earpiece mode.
+func (v *VoIPManager) ensureActiveCallRoute(checkSink, checkSource bool) {
+	v.routeMu.Lock()
+	defer v.routeMu.Unlock()
+
+	v.mu.RLock()
+	active := v.currentCall != nil
+	route := v.snap.AudioRoute
+	var pids []int
+	if v.spkCmd != nil && v.spkCmd.Process != nil {
+		pids = append(pids, v.spkCmd.Process.Pid)
+	}
+	if v.ringCmd != nil && v.ringCmd.Process != nil {
+		pids = append(pids, v.ringCmd.Process.Pid)
+	}
+	v.mu.RUnlock()
+
+	if !active {
+		return
+	}
+	wantPort := pulsePortForRoute(route)
+	vol := v.volumeForRoute(route)
+
+	if checkSink {
+		if actualOut := v.activePrimaryOutputPort(); actualOut != "" && actualOut != wantPort {
+			log.Printf("[voip] route guard: sink.primary_output drifted to %s (want %s); restoring", actualOut, wantPort)
+			v.setPulsePortForced(wantPort)
+			for _, pid := range pids {
+				v.movePIDToPrimaryOutput(pid, vol)
+			}
+		}
+	}
+
+	if checkSource {
+		if actualIn := v.activePrimaryInputPort(); actualIn == "input-voice_call" {
+			wantIn := pulseSourcePortForOutputPort(wantPort)
+			log.Printf("[voip] route guard: source.primary_input drifted to %s; restoring %s", actualIn, wantIn)
+			v.setPulseSourcePortForced(wantIn)
+		}
+	}
+}
+
+// watchAudioRoute listens to event-driven `pactl subscribe` notifications ONLY while a call
+// or ringback context is active, restoring the desired earpiece/speaker port within ~80ms
+// whenever Sailfish OHM or module-policy-enforcement overrides sink.primary_output.
+func (v *VoIPManager) watchAudioRoute(ctx context.Context) {
+	if _, err := exec.LookPath("pactl"); err != nil {
+		return
+	}
+	cmd := exec.CommandContext(ctx, "pactl", "subscribe")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		return
+	}
+
+	var pendingMask atomic.Uint32 // bit 1 = sink, bit 2 = source
+	triggerCh := make(chan struct{}, 1)
+	go func() {
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-triggerCh:
+				if timer == nil {
+					timer = time.NewTimer(80 * time.Millisecond)
+				} else {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(80 * time.Millisecond)
+				}
+				timerC = timer.C
+			case <-timerC:
+				timerC = nil
+				if ctx.Err() != nil {
+					return
+				}
+				mask := pendingMask.Swap(0)
+				v.ensureActiveCallRoute(mask&1 != 0, mask&2 != 0)
+			}
+		}
+	}()
+
+	sc := bufio.NewScanner(stdout)
+	for sc.Scan() {
+		line := sc.Text()
+		if !shouldTriggerRouteGuard(line) {
+			continue
+		}
+		// Ignore PulseAudio events triggered by our own output-parking -> target port bounce
+		lastNS := v.lastPortForceNS.Load()
+		if lastNS > 0 && time.Since(time.Unix(0, lastNS)) < 250*time.Millisecond {
+			continue
+		}
+		var bits uint32
+		if strings.Contains(line, "'change' on sink #") {
+			bits |= 1
+		}
+		if strings.Contains(line, "'change' on source #") {
+			bits |= 2
+		}
+		if strings.Contains(line, "'change' on card #") {
+			bits |= 3
+		}
+		pendingMask.Or(bits)
+		select {
+		case triggerCh <- struct{}{}:
+		default:
+		}
+	}
+	_ = cmd.Wait()
 }
 
 // parsePrimaryOutputSinkID parses `LC_ALL=C pactl list short sinks` and returns the numeric
@@ -1314,8 +1524,21 @@ func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, ove
 		case <-time.After(d):
 		}
 		if found, moved := v.movePIDToPrimaryOutput(pid, volToApply()); found {
-			if moved || overridePort != "" {
-				v.setPulsePortForced(portToApply())
+			wantPort := portToApply()
+			needBounce := moved || overridePort != "" || wantPort == "output-earpiece"
+			if !needBounce {
+				if actualPort := v.activePrimaryOutputPort(); actualPort != "" && actualPort != wantPort {
+					needBounce = true
+				}
+			}
+			// Always bounce earpiece on initial live stream start (even if 60-fishwhatsapp.conf
+			// already placed it on sink.primary_output so moved==false) because Fairphone 5
+			// droid-hal/OHM can keep or reset the hardware Awinic amp in speaker mode when the
+			// stream transitions from SUSPENDED -> RUNNING.
+			if needBounce {
+				v.routeMu.Lock()
+				v.setPulsePortForced(wantPort)
+				v.routeMu.Unlock()
 			}
 			pinned = true
 			break
@@ -1327,16 +1550,26 @@ func (v *VoIPManager) pinStreamToPrimaryOutput(ctx context.Context, pid int, ove
 	if !pinned {
 		return
 	}
-	// Follow-up verification in case policy-enforcement re-routed on stream resume;
-	// only re-bounce the hardware port if the stream was actually moved off primary_output.
-	for _, wait := range []time.Duration{350 * time.Millisecond, 900 * time.Millisecond} {
+	// Follow-up verification covering Sailfish OHM's 200ms delayed_port_change (ihf -> output-speaker)
+	// triggered when QML Permissions / ringtone teardown fires right after call start on fast Wi-Fi.
+	for _, wait := range []time.Duration{250 * time.Millisecond, 600 * time.Millisecond, 1200 * time.Millisecond} {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(wait):
 		}
-		if found, moved := v.movePIDToPrimaryOutput(pid, volToApply()); found && moved {
-			v.setPulsePortForced(portToApply())
+		wantPort := portToApply()
+		vol := volToApply()
+		found, moved := v.movePIDToPrimaryOutput(pid, vol)
+		actualPort := v.activePrimaryOutputPort()
+		if (found && moved) || (actualPort != "" && actualPort != wantPort) {
+			log.Printf("[voip] post-start verify: restoring sink.primary_output port %s -> %s (moved=%v)", actualPort, wantPort, moved)
+			v.routeMu.Lock()
+			v.setPulsePortForced(wantPort)
+			if found {
+				v.applyPIDVolume(pid, vol)
+			}
+			v.routeMu.Unlock()
 		}
 	}
 }
@@ -1479,6 +1712,7 @@ func (v *VoIPManager) startRingback(call *meowcaller.Call, route string) {
 	go logCmdStderr("pacat-ringback", stderr)
 	pinnedCh := make(chan struct{})
 	go v.pinStreamToPrimaryOutput(ringCtx, pid, "", func() { close(pinnedCh) })
+	go v.watchAudioRoute(ringCtx)
 	log.Printf("[voip] outgoing ringback tone started (route=%s, pid=%d)", route, pid)
 
 	go func() {
@@ -1810,6 +2044,7 @@ func (v *VoIPManager) startAudioBridge(call *meowcaller.Call, route string) {
 				v.mu.Unlock()
 
 				go v.pinStreamToPrimaryOutput(audioCtx, spkCmd.Process.Pid, "", nil)
+				go v.watchAudioRoute(audioCtx)
 
 				call.Receive(meowcaller.SinkFunc(func(pcm []float32) {
 					if len(pcm) == 0 {

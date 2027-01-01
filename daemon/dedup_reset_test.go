@@ -297,7 +297,7 @@ func TestResetAllDataWipesStoreMediaAndEndpoint(t *testing.T) {
 	api := NewAPIServer(tmp, store, mgr, nil, hub)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/reset", nil)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18745/api/reset", nil)
 	api.Routes().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 from /api/reset, got %d (%s)", rec.Code, rec.Body.String())

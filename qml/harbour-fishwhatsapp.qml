@@ -10,11 +10,12 @@ import "cover"
 ApplicationWindow {
     id: appWindow
 
-    property string appVersion: "0.1.9"
+    property string appVersion: "0.1.10"
     property string uiLang: Helpers.normalizeLang(Qt.locale().name)
     property string clientLocale: uiLang === "pl" ? "pl-PL" : "en-US"
     property string daemonUrl: "http://127.0.0.1:18745"
     property string dataDir: ""
+    property string apiToken: ""
 
     function tr(key, vars) {
         return Helpers.tr(uiLang, key, vars)
@@ -98,6 +99,7 @@ ApplicationWindow {
     signal callStateChanged(var callSnap)
     signal typingChanged(string chatJid)
     signal presenceChanged(string jid)
+    signal cameraPhotoReady(string chatJid, string filePath)
 
     initialPage: Component { MainPage {} }
     cover: Component { CoverPage {} }
@@ -141,6 +143,9 @@ ApplicationWindow {
                     if (res && res.data_dir) {
                         appWindow.dataDir = String(res.data_dir)
                     }
+                    if (res && res.api_token) {
+                        appWindow.apiToken = String(res.api_token)
+                    }
                     if (res && res.locale) {
                         if (res.locale.lang) appWindow.uiLang = Helpers.normalizeLang(res.locale.lang)
                         if (res.locale.bcp47) appWindow.clientLocale = res.locale.bcp47
@@ -170,7 +175,11 @@ ApplicationWindow {
         target: Qt.application
         onStateChanged: {
             if (appWindow.bridgeReady) {
-                appWindow.apiCall("set_app_active", [Qt.application.state === Qt.ApplicationActive])
+                var active = Qt.application.state === Qt.ApplicationActive
+                appWindow.apiCall("set_app_active", [active])
+                if (active) {
+                    appWindow.apiCall("check_camera_capture", [])
+                }
             }
         }
     }
@@ -310,6 +319,9 @@ ApplicationWindow {
             pmap[d.jid] = d
             presenceMap = pmap
             presenceChanged(d.jid || "")
+        } else if (t === "camera_photo_ready") {
+            cameraPhotoReady(d.chat_jid || "", d.path || "")
+            appWindow.activate()
         }
     }
 
@@ -321,6 +333,10 @@ ApplicationWindow {
     function avatarUrl(relPath) {
         if (!relPath || !dataDir) return ""
         return "file://" + dataDir + "/avatars/" + relPath
+    }
+
+    function authQuerySuffix() {
+        return apiToken ? ("&token=" + encodeURIComponent(apiToken)) : ""
     }
 
     function typingTextFor(chatJid) {

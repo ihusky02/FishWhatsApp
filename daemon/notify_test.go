@@ -39,4 +39,16 @@ func TestBuildMessageNotificationHints(t *testing.T) {
 	if got := hintsZero["x-nemo-item-count"].Value(); got != int32(1) {
 		t.Fatalf("x-nemo-item-count(0) = %v, want 1", got)
 	}
+
+	// Silent in-call notifications omit NGFD audible feedback so call audio routing is undisturbed
+	hintsSilent := buildMessageNotificationHintsEx("48123456789@s.whatsapp.net", "Jan", "Hej", 2, ts, true)
+	if _, exists := hintsSilent["x-nemo-feedback"]; exists {
+		t.Fatalf("silent notification must not include x-nemo-feedback")
+	}
+	if _, exists := hintsSilent["x-nemo-display-on"]; exists {
+		t.Fatalf("silent notification must not wake display via x-nemo-display-on")
+	}
+	if got := hintsSilent["x-nemo-item-count"].Value(); got != int32(2) {
+		t.Fatalf("silent x-nemo-item-count = %v, want 2", got)
+	}
 }

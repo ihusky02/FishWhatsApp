@@ -107,7 +107,7 @@ Page {
         fillMode: Image.PreserveAspectCrop
         cache: false
         rotation: (appWindow.activeCall.remote_video_orientation || 0) * 90
-        source: visible ? (appWindow.daemonUrl + "/api/call/video/remote.jpg?seq=" + callPage.videoFrameSeq) : ""
+        source: visible ? (appWindow.daemonUrl + "/api/call/video/remote.jpg?seq=" + callPage.videoFrameSeq + appWindow.authQuerySuffix()) : ""
     }
 
     // === Caller Identity, Phase & Video Upgrade Header ===

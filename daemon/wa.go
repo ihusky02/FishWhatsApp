@@ -4,7 +4,9 @@ package main
 
 import (
 	"context"
+	"crypto/md5"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"math/rand"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -49,15 +52,15 @@ type StoredMediaMeta struct {
 }
 
 type ConnectionState struct {
-	Paired      bool   `json:"paired"`
-	Connected   bool   `json:"connected"`
-	SelfJID     string `json:"self_jid"`
-	SelfName    string `json:"self_name"`
-	QRCode      string `json:"qr_code"`
-	PairingCode string `json:"pairing_code"`
-	StatusText  string `json:"status_text"`
-	TotalUnread int    `json:"total_unread"`
-	LastError   string `json:"last_error"`
+	Paired       bool   `json:"paired"`
+	Connected    bool   `json:"connected"`
+	SelfJID      string `json:"self_jid"`
+	SelfName     string `json:"self_name"`
+	QRCode       string `json:"qr_code"`
+	PairingCode  string `json:"pairing_code"`
+	StatusText   string `json:"status_text"`
+	TotalUnread  int    `json:"total_unread"`
+	LastError    string `json:"last_error"`
 	VoIPEnabled  bool   `json:"voip_enabled"`
 	AppActive    bool   `json:"app_active"`
 	ClientLocale string `json:"client_locale"`
@@ -1469,7 +1472,13 @@ func (m *WAManager) handleIncomingMessage(evt *events.Message) {
 			if chat != nil && chat.UnreadCount > 0 {
 				unread = chat.UnreadCount
 			}
-			m.notifier.NotifyMessageWithCount(chatJID, title, messagePreview(*msg), unread)
+			if m.voip != nil && m.voip.Snapshot().Active {
+				// Suppress audible NGFD IM alert during an active VoIP call so Sailfish OHM
+				// never hijacks sink.primary_output back to output-speaker mid-call.
+				m.notifier.NotifyMessageSilentWithCount(chatJID, title, messagePreview(*msg), unread)
+			} else {
+				m.notifier.NotifyMessageWithCount(chatJID, title, messagePreview(*msg), unread)
+			}
 		}
 	}
 }
@@ -2018,7 +2027,7 @@ func (m *WAManager) saveMediaFile(id, mimeType, origName string, data []byte) (s
 	safeID := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_").Replace(id)
 	filename := safeID + ext
 	fullPath := filepath.Join(m.dataDir, "media", filename)
-	if err := os.WriteFile(fullPath, data, 0o644); err != nil {
+	if err := os.WriteFile(fullPath, data, 0o600); err != nil {
 		return "", err
 	}
 	return filename, nil
@@ -2323,7 +2332,44 @@ func (m *WAManager) SendReaction(ctx context.Context, chatJID, msgID, emoji stri
 	return nil
 }
 
-func (m *WAManager) SendMedia(ctx context.Context, target, filePath, mediaKind, caption string, durationSec int, ptt bool) (*Message, error) {
+// removeFileAndThumbnailCache deletes a temporary captured photo from disk along with
+// any freedesktop / Sailfish OS cached thumbnails for its file:// URI.
+func removeFileAndThumbnailCache(filePath string) {
+	absPath, err := filepath.Abs(filePath)
+	if err != nil {
+		absPath = filePath
+	}
+	realPath, _ := filepath.EvalSymlinks(absPath)
+	if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+		log.Printf("[wa] cleanup source media %q warning: %v", absPath, err)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	candidates := []string{absPath}
+	if realPath != "" && realPath != absPath {
+		candidates = append(candidates, realPath)
+	}
+	thumbDirs := []string{
+		filepath.Join(home, ".cache", "thumbnails", "normal"),
+		filepath.Join(home, ".cache", "thumbnails", "large"),
+		filepath.Join(home, ".cache", "thumbnails", "x-large"),
+		filepath.Join(home, ".cache", "thumbnails", "xx-large"),
+		filepath.Join(home, ".cache", "thumbnails", "fail", "gnome-thumbnail-factory"),
+		filepath.Join(home, ".cache", "org.nemomobile", "thumbnails"),
+	}
+	for _, cand := range candidates {
+		uri := (&url.URL{Scheme: "file", Path: filepath.ToSlash(cand)}).String()
+		sum := md5.Sum([]byte(uri))
+		thumbName := hex.EncodeToString(sum[:]) + ".png"
+		for _, dir := range thumbDirs {
+			_ = os.Remove(filepath.Join(dir, thumbName))
+		}
+	}
+}
+
+func (m *WAManager) SendMedia(ctx context.Context, target, filePath, mediaKind, caption string, durationSec int, ptt bool, deleteSource bool) (*Message, error) {
 	if !m.cli.IsConnected() {
 		return nil, errors.New("brak połączenia z WhatsApp")
 	}
@@ -2338,6 +2384,10 @@ func (m *WAManager) SendMedia(ctx context.Context, target, filePath, mediaKind, 
 	}
 	if len(data) == 0 {
 		return nil, errors.New("plik jest pusty")
+	}
+	dataLen := int64(len(data))
+	if deleteSource {
+		defer clear(data)
 	}
 
 	fileName := filepath.Base(filePath)
@@ -2459,7 +2509,12 @@ func (m *WAManager) SendMedia(ctx context.Context, target, filePath, mediaKind, 
 		return nil, err
 	}
 
+	// Keep the sent photo visible inside FishWhatsApp (encrypted at rest when Privacy Vault is active),
+	// while immediately deleting the original camera capture + thumbnails from disk when deleteSource is set.
 	relPath, _ := m.saveMediaFile(resp.ID, mimeType, fileName, data)
+	if deleteSource {
+		removeFileAndThumbnailCache(filePath)
+	}
 	selfJID := ""
 	if m.cli.Store.ID != nil {
 		selfJID = m.cli.Store.ID.ToNonAD().String()
@@ -2476,7 +2531,7 @@ func (m *WAManager) SendMedia(ctx context.Context, target, filePath, mediaKind, 
 		MediaPath:       relPath,
 		MediaMime:       mimeType,
 		MediaName:       fileName,
-		MediaSize:       int64(len(data)),
+		MediaSize:       dataLen,
 		MediaDuration:   durationSec,
 		MediaDownloaded: relPath != "",
 		AckStatus:       1,

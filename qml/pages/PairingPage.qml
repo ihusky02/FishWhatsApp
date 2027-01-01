@@ -104,7 +104,7 @@ Page {
                         anchors.margins: Theme.paddingMedium
                         fillMode: Image.PreserveAspectFit
                         cache: false
-                        source: appWindow.qrCode !== "" ? (appWindow.daemonUrl + "/api/qr.png?seq=" + appWindow.qrSeq) : ""
+                        source: appWindow.qrCode !== "" ? (appWindow.daemonUrl + "/api/qr.png?seq=" + appWindow.qrSeq + appWindow.authQuerySuffix()) : ""
                     }
 
                     BusyIndicator {

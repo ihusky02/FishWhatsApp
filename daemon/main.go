@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"io"
@@ -98,19 +100,48 @@ func setupDaemonLogging(dataDir string) (*os.File, io.Writer) {
 	return f, mw
 }
 
+func generateAPIToken() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		log.Fatalf("generate api token: %v", err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func writeTokenFileAtomic(path, token string) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(token+"\n"), 0o600); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, 0o600)
+	return os.Rename(tmp, path)
+}
+
 // === Daemon Startup & Graceful Shutdown ===
 // Initializes storage, D-Bus notifications, WhatsApp/VoIP managers, and the loopback HTTP server.
 func main() {
+	hardenProcessMemory()
+
 	addr := flag.String("addr", "127.0.0.1:18745", "local HTTP/SSE listen address")
 	dataDir := flag.String("data", defaultDataDir(), "data directory for databases and media")
 	flag.Parse()
 
-	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		log.Fatalf("create data dir: %v", err)
 	}
+	_ = os.Chmod(*dataDir, 0o700)
 	for _, sub := range []string{"media", "avatars", "tmp"} {
-		_ = os.MkdirAll(filepath.Join(*dataDir, sub), 0o755)
+		subPath := filepath.Join(*dataDir, sub)
+		_ = os.MkdirAll(subPath, 0o700)
+		_ = os.Chmod(subPath, 0o700)
 	}
+
+	apiToken := generateAPIToken()
+	tokenPath := filepath.Join(*dataDir, "api.token")
+	if err := writeTokenFileAtomic(tokenPath, apiToken); err != nil {
+		log.Fatalf("write api token: %v", err)
+	}
+	defer os.Remove(tokenPath)
 
 	logFile, logWriter := setupDaemonLogging(*dataDir)
 	if logFile != nil {
@@ -136,6 +167,7 @@ func main() {
 	defer wa.Close()
 
 	api := NewAPIServer(*dataDir, store, wa, wa.voip, hub)
+	api.SetAPIToken(apiToken)
 
 	srv := &http.Server{
 		Addr:              *addr,

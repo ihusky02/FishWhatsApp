@@ -3,9 +3,11 @@ package main
 // api.go - Loopback HTTP/JSON and SSE server exposing WhatsApp, media, status, and VoIP controls to QML.
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,11 +18,12 @@ import (
 // === Server Initialization & JSON Helpers ===
 // Wires daemon dependencies into APIServer and provides common JSON encode/decode response helpers.
 type APIServer struct {
-	dataDir string
-	store   *AppStore
-	wa      *WAManager
-	voip    *VoIPManager
-	hub     *EventHub
+	dataDir  string
+	store    *AppStore
+	wa       *WAManager
+	voip     *VoIPManager
+	hub      *EventHub
+	apiToken string
 }
 
 func NewAPIServer(dataDir string, store *AppStore, wa *WAManager, voip *VoIPManager, hub *EventHub) *APIServer {
@@ -31,6 +34,10 @@ func NewAPIServer(dataDir string, store *AppStore, wa *WAManager, voip *VoIPMana
 		voip:    voip,
 		hub:     hub,
 	}
+}
+
+func (a *APIServer) SetAPIToken(apiToken string) {
+	a.apiToken = apiToken
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -55,7 +62,15 @@ func (a *APIServer) Routes() http.Handler {
 
 	// Health & state
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"ok": true, "state": a.wa.State(), "call": a.voip.Snapshot()})
+		if !a.isRequestAuthenticated(r) {
+			writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
+		var callSnap any
+		if a.voip != nil {
+			callSnap = a.voip.Snapshot()
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "state": a.wa.State(), "call": callSnap})
 	})
 	mux.HandleFunc("/api/logs", func(w http.ResponseWriter, r *http.Request) {
 		data, err := os.ReadFile(filepath.Join(a.dataDir, "daemon.log"))
@@ -285,18 +300,19 @@ func (a *APIServer) Routes() http.Handler {
 	})
 	mux.HandleFunc("/api/messages/send_media", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			JID         string `json:"jid"`
-			FilePath    string `json:"file_path"`
-			MediaKind   string `json:"media_kind"`
-			Caption     string `json:"caption"`
-			DurationSec int    `json:"duration_sec"`
-			PTT         bool   `json:"ptt"`
+			JID          string `json:"jid"`
+			FilePath     string `json:"file_path"`
+			MediaKind    string `json:"media_kind"`
+			Caption      string `json:"caption"`
+			DurationSec  int    `json:"duration_sec"`
+			PTT          bool   `json:"ptt"`
+			DeleteSource bool   `json:"delete_source"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeErr(w, 400, err)
 			return
 		}
-		msg, err := a.wa.SendMedia(r.Context(), body.JID, body.FilePath, body.MediaKind, body.Caption, body.DurationSec, body.PTT)
+		msg, err := a.wa.SendMedia(r.Context(), body.JID, body.FilePath, body.MediaKind, body.Caption, body.DurationSec, body.PTT, body.DeleteSource)
 		if err != nil {
 			writeErr(w, 400, err)
 			return
@@ -583,7 +599,63 @@ func (a *APIServer) Routes() http.Handler {
 		serveRootFile(w, r, filepath.Join(a.dataDir, "avatars"), name)
 	})
 
-	return mux
+	return a.securityMiddleware(mux)
+}
+
+func isLoopbackHostHeader(rawHost string) bool {
+	if rawHost == "" {
+		return true
+	}
+	host := rawHost
+	if h, _, err := net.SplitHostPort(rawHost); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func allowsQueryToken(path string) bool {
+	return strings.HasPrefix(path, "/api/media/") ||
+		strings.HasPrefix(path, "/api/avatars/") ||
+		path == "/api/qr.png" ||
+		path == "/api/call/video/remote.jpg"
+}
+
+func (a *APIServer) isRequestAuthenticated(r *http.Request) bool {
+	if a.apiToken == "" {
+		return true
+	}
+	cand := strings.TrimSpace(r.Header.Get("X-FishWhatsApp-Token"))
+	if cand == "" {
+		if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
+			cand = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		}
+	}
+	if cand == "" && r.Method == http.MethodGet && allowsQueryToken(r.URL.Path) {
+		cand = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if len(cand) != len(a.apiToken) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(cand), []byte(a.apiToken)) == 1
+}
+
+func (a *APIServer) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHostHeader(r.Host) || r.Header.Get("Origin") != "" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+
+		if r.URL.Path != "/api/health" && !a.isRequestAuthenticated(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // === Sandboxed Media Serving & SSE Event Stream ===
@@ -633,8 +705,10 @@ func (a *APIServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	// Send initial snapshot immediately
 	initState, _ := json.Marshal(SSEEvent{Type: "state", Data: a.wa.State()})
 	_, _ = fmt.Fprintf(w, "data: %s\n\n", initState)
-	initCall, _ := json.Marshal(SSEEvent{Type: "call", Data: a.voip.Snapshot()})
-	_, _ = fmt.Fprintf(w, "data: %s\n\n", initCall)
+	if a.voip != nil {
+		initCall, _ := json.Marshal(SSEEvent{Type: "call", Data: a.voip.Snapshot()})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", initCall)
+	}
 	flusher.Flush()
 
 	ctx := r.Context()

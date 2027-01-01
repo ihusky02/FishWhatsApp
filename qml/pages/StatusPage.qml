@@ -26,6 +26,7 @@ Page {
             visible: statusObj.msg_type === "image" && statusObj.media_path
             anchors.fill: parent
             fillMode: Image.PreserveAspectFit
+            cache: false
             source: statusObj.media_path ? appWindow.mediaUrl(statusObj.media_path) : ""
         }
 

@@ -165,6 +165,85 @@ class FishWhatsAppStabilityTests(unittest.TestCase):
         self.assertIn("senderNameColor", conv_qml)
         self.assertIn("onNamesRefreshed", conv_qml)
 
+    def test_camera_capture_detects_new_photo_and_cancels_cleanly(self):
+        mod = _load_bridge()
+        with tempfile.TemporaryDirectory() as tmp:
+            cam_dir = Path(tmp) / "Camera"
+            cam_dir.mkdir()
+            (cam_dir / "old_photo.jpg").write_bytes(b"x" * 2048)
+
+            emitted = []
+            launched = []
+
+            def fake_launch(facing="back"):
+                launched.append(facing)
+                return True, ""
+
+            with mock.patch.object(mod, "_camera_watch_dirs", return_value=[str(cam_dir)]), \
+                 mock.patch.object(mod, "_launch_default_camera", side_effect=fake_launch), \
+                 mock.patch.object(mod, "_emit", side_effect=lambda name, payload: emitted.append((name, payload))):
+                res = mod.start_camera_capture("48600123456@s.whatsapp.net", "front")
+                self.assertTrue(res["ok"])
+                self.assertEqual(launched, ["front"])
+
+                # New photo snapped by default camera
+                new_photo = cam_dir / "20270101_070000.jpg"
+                new_photo.write_bytes(b"JPEG" * 512)
+
+                chk = mod.check_camera_capture()
+                self.assertTrue(chk["ok"])
+                self.assertEqual(chk["path"], str(new_photo))
+                self.assertEqual(len(emitted), 1)
+                self.assertEqual(emitted[0][1]["type"], "camera_photo_ready")
+                self.assertEqual(emitted[0][1]["data"]["path"], str(new_photo))
+
+                # Discarding removes the file from disk
+                mod.cancel_camera_capture(str(new_photo))
+                self.assertFalse(new_photo.exists())
+
+    def test_send_media_delete_source_purges_photo_and_thumbnail(self):
+        mod = _load_bridge()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            photo = fake_home / "Pictures" / "Camera" / "snap.jpg"
+            photo.parent.mkdir(parents=True)
+            photo.write_bytes(b"JPEGDATA" * 256)
+
+            uri = "file://" + mod.urllib.parse.quote(str(photo.resolve()), safe="/")
+            thumb = fake_home / ".cache" / "thumbnails" / "normal" / (mod.hashlib.md5(uri.encode()).hexdigest() + ".png")
+            thumb.parent.mkdir(parents=True)
+            thumb.write_bytes(b"PNGTHUMB")
+
+            with mock.patch.dict(mod.os.environ, {"HOME": str(fake_home)}), \
+                 mock.patch.object(mod, "_request", return_value={"ok": True}) as mock_req:
+                res = mod.send_media("48600123456@s.whatsapp.net", str(photo), "image", "Hi", 0, False, True)
+                self.assertTrue(res["ok"])
+                self.assertTrue(mock_req.call_args[0][2]["delete_source"])
+                self.assertFalse(photo.exists())
+                self.assertFalse(thumb.exists())
+
+    def test_ui_replaces_paperclip_with_plus_camera_menu(self):
+        conv_qml = (ROOT / "qml" / "pages" / "ConversationPage.qml").read_text(encoding="utf-8")
+        self.assertNotIn("icon-m-attach", conv_qml)
+        self.assertIn("icon-m-add", conv_qml)
+        self.assertIn("insert_attachment", conv_qml)
+        self.assertIn("take_photo_rear", conv_qml)
+        self.assertIn("take_photo_front", conv_qml)
+        self.assertIn("cache: false", conv_qml)
+        self.assertIn("photo_sent_deleted_locally", conv_qml)
+
+        app_qml = (ROOT / "qml" / "harbour-fishwhatsapp.qml").read_text(encoding="utf-8")
+        self.assertIn("cameraPhotoReady", app_qml)
+        self.assertIn("check_camera_capture", app_qml)
+
+    def test_bridge_reads_api_token(self):
+        mod = _load_bridge()
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_file = Path(tmp) / "api.token"
+            tok_file.write_text("deadbeef1234\n", encoding="utf-8")
+            with mock.patch.object(mod, "DATA_DIR", tmp):
+                self.assertEqual(mod.get_api_token(), "deadbeef1234")
+
 
 if __name__ == "__main__":
     unittest.main()

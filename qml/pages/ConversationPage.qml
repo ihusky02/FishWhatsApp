@@ -29,6 +29,10 @@ Page {
     property int recordSeconds: 0
     property string playingAudioId: ""
     property double lastTypingSentMs: 0
+    property bool attachMenuOpen: false
+    property bool waitingForCamera: false
+    property string pendingCameraPhotoPath: ""
+    property bool sendingCameraPhoto: false
     readonly property bool isLightAmbience: (palette ? palette.colorScheme : Theme.colorScheme) === Theme.DarkOnLight
 
     ListModel { id: msgModel }
@@ -142,6 +146,25 @@ Page {
     }
 
     function sendCurrentText() {
+        if (pendingCameraPhotoPath !== "") {
+            if (sendingCameraPhoto) return
+            var photoPath = pendingCameraPhotoPath
+            var caption = inputField.text.trim()
+            sendingCameraPhoto = true
+            typingStopTimer.stop()
+            appWindow.apiCall("send_typing", [chatJid, "paused"])
+            appWindow.apiCall("send_media", [convPage.chatJid, photoPath, "image", caption, 0, false, true], function(res) {
+                convPage.sendingCameraPhoto = false
+                if (res && res.ok) {
+                    convPage.pendingCameraPhotoPath = ""
+                    inputField.text = ""
+                } else {
+                    appWindow.showError((res && res.error) ? res.error : appWindow.tr("error_generic"))
+                }
+            })
+            return
+        }
+
         var txt = inputField.text.trim()
         if (txt === "") return
         inputField.text = ""
@@ -160,6 +183,29 @@ Page {
         replyToSender = ""
         replyToText = ""
         appWindow.apiCall("send_text", [chatJid, txt, qid])
+    }
+
+    function startCameraPhoto(facing) {
+        attachMenuOpen = false
+        if (pendingCameraPhotoPath !== "") {
+            var oldPath = pendingCameraPhotoPath
+            pendingCameraPhotoPath = ""
+            appWindow.apiCall("cancel_camera_capture", [oldPath])
+        }
+        waitingForCamera = true
+        appWindow.apiCall("start_camera_capture", [convPage.chatJid, facing || "back"], function(res) {
+            if (!res || !res.ok) {
+                convPage.waitingForCamera = false
+                appWindow.showError((res && res.error) ? res.error : appWindow.tr("error_generic"))
+            }
+        })
+    }
+
+    function discardCameraPhoto() {
+        var oldPath = pendingCameraPhotoPath
+        waitingForCamera = false
+        pendingCameraPhotoPath = ""
+        appWindow.apiCall("cancel_camera_capture", [oldPath])
     }
 
     function refreshMessageNames() {
@@ -254,6 +300,12 @@ Page {
         })
     }
 
+    Component.onDestruction: {
+        if (waitingForCamera || pendingCameraPhotoPath !== "") {
+            appWindow.apiCall("cancel_camera_capture", [pendingCameraPhotoPath])
+        }
+    }
+
     Connections {
         target: appWindow
         onMessageReceived: {
@@ -302,6 +354,13 @@ Page {
         }
         onNamesRefreshed: {
             if (convPage.groupChat) convPage.refreshMessageNames()
+        }
+        onCameraPhotoReady: {
+            if (chatJid === convPage.chatJid && filePath !== "") {
+                convPage.waitingForCamera = false
+                convPage.attachMenuOpen = false
+                convPage.pendingCameraPhotoPath = filePath
+            }
         }
     }
 
@@ -621,6 +680,7 @@ Page {
                         sourceSize.height: model.msg_type === "sticker" ? 220 : 480
                         fillMode: Image.PreserveAspectFit
                         smooth: true
+                        cache: false
                         asynchronous: true
                         source: (model.media_downloaded && model.media_path !== "") ? appWindow.mediaUrl(model.media_path) : ""
 
@@ -681,9 +741,20 @@ Page {
                         }
                     }
 
+                    // Ephemeral sent camera photo notice (local file & cache purged immediately after send)
+                    Label {
+                        visible: !model.deleted && model.from_me && model.msg_type === "image" && !model.media_downloaded && model.media_path === ""
+                        width: Math.min(bubbleRect.maxContentW, implicitWidth)
+                        wrapMode: Text.Wrap
+                        font.pixelSize: Theme.fontSizeExtraSmall
+                        font.italic: true
+                        color: Theme.rgba("#FFFFFF", 0.82)
+                        text: "📷 " + appWindow.tr("photo_sent_deleted_locally")
+                    }
+
                     // Video / Document / Undownloaded Media button
                     Button {
-                        visible: !model.deleted && ((model.msg_type === "video" || model.msg_type === "document") || (model.msg_type === "image" && !model.media_downloaded))
+                        visible: !model.deleted && ((model.msg_type === "video" || model.msg_type === "document") || (model.msg_type === "image" && !model.media_downloaded && !model.from_me))
                         text: model.media_downloaded
                               ? (model.msg_type === "video" ? appWindow.tr("open_video") : ("📄 " + (model.media_name || appWindow.tr("save_file"))))
                               : (appWindow.tr("download_prefix") + (model.media_name || model.msg_type) + (model.media_size > 0 ? (" (" + Helpers.formatSize(model.media_size) + ")") : ""))
@@ -879,6 +950,200 @@ Page {
             }
         }
 
+        // '+' Attach & Camera options drawer
+        Rectangle {
+            visible: convPage.attachMenuOpen && !convPage.recordingVoice
+            width: parent.width
+            height: attachMenuCol.implicitHeight + Theme.paddingSmall * 2
+            color: convPage.isLightAmbience ? Theme.rgba("#F0F2F5", 0.98) : Theme.rgba("#182229", 0.98)
+
+            Rectangle {
+                anchors { top: parent.top; left: parent.left; right: parent.right }
+                height: 1
+                color: convPage.isLightAmbience ? Theme.rgba("#000000", 0.14) : Theme.rgba("#FFFFFF", 0.12)
+            }
+
+            Column {
+                id: attachMenuCol
+                anchors {
+                    left: parent.left
+                    right: parent.right
+                    verticalCenter: parent.verticalCenter
+                }
+
+                BackgroundItem {
+                    width: parent.width
+                    height: Theme.itemSizeSmall
+                    onClicked: {
+                        convPage.attachMenuOpen = false
+                        openPicker("all")
+                    }
+                    Row {
+                        anchors {
+                            left: parent.left
+                            right: parent.right
+                            leftMargin: Theme.horizontalPageMargin
+                            rightMargin: Theme.horizontalPageMargin
+                            verticalCenter: parent.verticalCenter
+                        }
+                        spacing: Theme.paddingMedium
+                        Label {
+                            text: "📎"
+                            font.pixelSize: Theme.fontSizeMedium
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Label {
+                            text: appWindow.tr("insert_attachment")
+                            font.pixelSize: Theme.fontSizeSmall
+                            color: convPage.isLightAmbience ? "#111B21" : "#FFFFFF"
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                }
+
+                BackgroundItem {
+                    width: parent.width
+                    height: Theme.itemSizeSmall
+                    onClicked: convPage.startCameraPhoto("back")
+                    Row {
+                        anchors {
+                            left: parent.left
+                            right: parent.right
+                            leftMargin: Theme.horizontalPageMargin
+                            rightMargin: Theme.horizontalPageMargin
+                            verticalCenter: parent.verticalCenter
+                        }
+                        spacing: Theme.paddingMedium
+                        Label {
+                            text: "📷"
+                            font.pixelSize: Theme.fontSizeMedium
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Label {
+                            text: appWindow.tr("take_photo_rear")
+                            font.pixelSize: Theme.fontSizeSmall
+                            color: convPage.isLightAmbience ? "#111B21" : "#FFFFFF"
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                }
+
+                BackgroundItem {
+                    width: parent.width
+                    height: Theme.itemSizeSmall
+                    onClicked: convPage.startCameraPhoto("front")
+                    Row {
+                        anchors {
+                            left: parent.left
+                            right: parent.right
+                            leftMargin: Theme.horizontalPageMargin
+                            rightMargin: Theme.horizontalPageMargin
+                            verticalCenter: parent.verticalCenter
+                        }
+                        spacing: Theme.paddingMedium
+                        Label {
+                            text: "🤳"
+                            font.pixelSize: Theme.fontSizeMedium
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Label {
+                            text: appWindow.tr("take_photo_front")
+                            font.pixelSize: Theme.fontSizeSmall
+                            color: convPage.isLightAmbience ? "#111B21" : "#FFFFFF"
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                }
+            }
+        }
+
+        // Waiting for Sailfish Camera capture banner
+        Rectangle {
+            visible: convPage.waitingForCamera && convPage.pendingCameraPhotoPath === ""
+            width: parent.width
+            height: Theme.itemSizeSmall
+            color: convPage.isLightAmbience ? Theme.rgba("#E5E9EC", 0.96) : Theme.rgba("#1F2C34", 0.96)
+
+            Row {
+                anchors {
+                    fill: parent
+                    leftMargin: Theme.horizontalPageMargin
+                    rightMargin: Theme.paddingSmall
+                }
+                spacing: Theme.paddingSmall
+                Label {
+                    width: parent.width - cancelCamWaitBtn.width - Theme.paddingSmall
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "📷 " + appWindow.tr("waiting_for_camera")
+                    font.pixelSize: Theme.fontSizeExtraSmall
+                    color: convPage.isLightAmbience ? "#008069" : "#25D366"
+                    truncationMode: TruncationMode.Fade
+                }
+                IconButton {
+                    id: cancelCamWaitBtn
+                    anchors.verticalCenter: parent.verticalCenter
+                    icon.source: "image://theme/icon-m-clear?" + (convPage.isLightAmbience ? "#111B21" : "#FFFFFF")
+                    onClicked: convPage.discardCameraPhoto()
+                }
+            }
+        }
+
+        // Pending ephemeral camera photo preview banner (cache: false; deleted on send or discard)
+        Rectangle {
+            visible: convPage.pendingCameraPhotoPath !== ""
+            width: parent.width
+            height: Theme.itemSizeMedium + Theme.paddingSmall
+            color: convPage.isLightAmbience ? Theme.rgba("#E5E9EC", 0.98) : Theme.rgba("#1F2C34", 0.98)
+
+            Rectangle {
+                anchors { top: parent.top; left: parent.left; right: parent.right }
+                height: 1
+                color: convPage.isLightAmbience ? Theme.rgba("#000000", 0.12) : Theme.rgba("#FFFFFF", 0.10)
+            }
+
+            Row {
+                anchors {
+                    fill: parent
+                    leftMargin: Theme.horizontalPageMargin
+                    rightMargin: Theme.paddingSmall
+                }
+                spacing: Theme.paddingMedium
+
+                Image {
+                    id: camPreviewThumb
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Theme.iconSizeMedium + Theme.paddingSmall
+                    height: width
+                    fillMode: Image.PreserveAspectCrop
+                    clip: true
+                    cache: false
+                    asynchronous: true
+                    sourceSize.width: 120
+                    sourceSize.height: 120
+                    source: convPage.pendingCameraPhotoPath !== "" ? ("file://" + convPage.pendingCameraPhotoPath) : ""
+                }
+
+                Label {
+                    width: parent.width - camPreviewThumb.width - discardCamPhotoBtn.width - Theme.paddingMedium * 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: convPage.sendingCameraPhoto ? appWindow.tr("sending_photo") : appWindow.tr("camera_photo_ready")
+                    font.pixelSize: Theme.fontSizeExtraSmall
+                    font.bold: true
+                    color: convPage.isLightAmbience ? "#008069" : "#25D366"
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                }
+
+                IconButton {
+                    id: discardCamPhotoBtn
+                    anchors.verticalCenter: parent.verticalCenter
+                    enabled: !convPage.sendingCameraPhoto
+                    icon.source: "image://theme/icon-m-clear?" + (convPage.isLightAmbience ? "#111B21" : "#FFFFFF")
+                    onClicked: convPage.discardCameraPhoto()
+                }
+            }
+        }
+
         // Standard composer bar (adapts cleanly to Snow White / DarkOnLight and dark ambiences)
         Rectangle {
             visible: !convPage.recordingVoice
@@ -905,8 +1170,10 @@ Page {
                 IconButton {
                     id: attachBtn
                     anchors.verticalCenter: parent.verticalCenter
-                    icon.source: "image://theme/icon-m-attach?" + (convPage.isLightAmbience ? "#2A3942" : "#FFFFFF")
-                    onClicked: openPicker("all")
+                    icon.source: "image://theme/icon-m-add?" + (convPage.isLightAmbience ? "#2A3942" : "#FFFFFF")
+                    rotation: convPage.attachMenuOpen ? 45 : 0
+                    Behavior on rotation { NumberAnimation { duration: 150 } }
+                    onClicked: convPage.attachMenuOpen = !convPage.attachMenuOpen
                 }
 
                 Rectangle {
@@ -923,12 +1190,15 @@ Page {
                         id: inputField
                         width: parent.width
                         anchors.verticalCenter: parent.verticalCenter
-                        placeholderText: appWindow.tr("message_placeholder")
+                        placeholderText: convPage.pendingCameraPhotoPath !== ""
+                                         ? appWindow.tr("photo_caption_placeholder")
+                                         : appWindow.tr("message_placeholder")
                         color: convPage.isLightAmbience ? "#111B21" : "#FFFFFF"
                         placeholderColor: convPage.isLightAmbience ? "#54656F" : Theme.rgba("#FFFFFF", 0.68)
                         labelVisible: false
                         backgroundStyle: TextEditor.NoBackground
                         height: Math.min(Theme.itemSizeExtraLarge * 1.5, Math.max(Theme.itemSizeSmall, implicitHeight))
+                        onActiveFocusChanged: if (activeFocus) convPage.attachMenuOpen = false
                         onTextChanged: {
                             if (text.length > 0) {
                                 var nowMs = Date.now()
@@ -945,7 +1215,8 @@ Page {
                 IconButton {
                     id: sendOrMicBtn
                     anchors.verticalCenter: parent.verticalCenter
-                    readonly property bool hasDraftText: inputField.text.trim().length > 0
+                    enabled: !convPage.sendingCameraPhoto
+                    readonly property bool hasDraftText: inputField.text.trim().length > 0 || convPage.pendingCameraPhotoPath !== ""
                     icon.source: (hasDraftText ? "image://theme/icon-m-send?" : "image://theme/icon-m-mic?")
                                  + (hasDraftText
                                     ? (convPage.isLightAmbience ? "#008069" : "#25D366")

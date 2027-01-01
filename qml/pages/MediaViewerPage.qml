@@ -41,6 +41,7 @@ Page {
             visible: mediaType !== "video"
             anchors.fill: parent
             fillMode: Image.PreserveAspectFit
+            cache: false
             source: mediaUrl
         }
 

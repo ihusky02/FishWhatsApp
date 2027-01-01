@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """PyOtherSide bridge between Sailfish OS Silica QML and harbour-fishwhatsappd."""
 
+import hashlib
 import http.client
 import json
 import os
@@ -31,10 +32,36 @@ DATA_DIR = os.path.expanduser("~/.local/share/harbour-fishwhatsapp")
 _sse_started = False
 _sse_lock = threading.Lock()
 _http_local = threading.local()
+_token_lock = threading.Lock()
+_api_token_cache = ""
 _rec_lock = threading.Lock()
 _rec_proc = None
 _rec_path = ""
 _rec_started_at = 0.0
+_cam_lock = threading.Lock()
+_cam_stop_evt = None
+_cam_session = None
+
+
+def _read_api_token(force_reload=False):
+    global _api_token_cache
+    with _token_lock:
+        if _api_token_cache and not force_reload:
+            return _api_token_cache
+        token_path = os.path.join(DATA_DIR, "api.token")
+        try:
+            with open(token_path, "r", encoding="utf-8") as fh:
+                tok = fh.read().strip()
+                if tok:
+                    _api_token_cache = tok
+                    return tok
+        except OSError:
+            pass
+        return _api_token_cache
+
+
+def get_api_token():
+    return _read_api_token(force_reload=True)
 
 
 def _emit(name, payload):
@@ -69,17 +96,24 @@ def _reset_conn():
 
 def _request(method, path, payload=None, timeout=20):
     data = None
-    headers = {"Accept": "application/json", "Connection": "keep-alive"}
+    base_headers = {"Accept": "application/json", "Connection": "keep-alive"}
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
-        headers["Content-Type"] = "application/json"
+        base_headers["Content-Type"] = "application/json"
 
     for attempt in range(2):
         try:
+            headers = dict(base_headers)
+            tok = _read_api_token(force_reload=(attempt > 0))
+            if tok:
+                headers["X-FishWhatsApp-Token"] = tok
             conn = _get_conn(timeout)
             conn.request(method, path, body=data, headers=headers)
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8")
+            if resp.status == 401 and attempt == 0:
+                _reset_conn()
+                continue
             if resp.status >= 400:
                 try:
                     err_body = json.loads(raw)
@@ -263,9 +297,13 @@ def ensure_daemon():
 def _sse_loop():
     while True:
         try:
+            headers = {"Accept": "text/event-stream"}
+            tok = _read_api_token(force_reload=True)
+            if tok:
+                headers["X-FishWhatsApp-Token"] = tok
             req = urllib.request.Request(
                 BASE_URL + "/api/events",
-                headers={"Accept": "text/event-stream"},
+                headers=headers,
             )
             with urllib.request.urlopen(req, timeout=None) as resp:
                 for raw_line in resp:
@@ -287,9 +325,16 @@ def _sse_loop():
 def init_bridge():
     global _sse_started
     health = ensure_daemon()
+    tok = _read_api_token(force_reload=True)
     if isinstance(health, dict):
+        if health.get("ok") and "state" not in health and tok:
+            # Reload full authenticated health snapshot once token is read
+            auth_health = _request("GET", "/api/health", timeout=3)
+            if isinstance(auth_health, dict) and auth_health.get("ok"):
+                health = auth_health
         health["locale"] = detect_system_locale()
         health["data_dir"] = DATA_DIR
+        health["api_token"] = tok
     with _sse_lock:
         if not _sse_started:
             _sse_started = True
@@ -418,8 +463,8 @@ def send_text(jid, text, quote_id=""):
     return _request("POST", "/api/messages/send", {"jid": jid, "text": text, "quote_id": quote_id or ""}, timeout=25)
 
 
-def send_media(jid, file_path, media_kind="", caption="", duration_sec=0, ptt=False):
-    return _request(
+def send_media(jid, file_path, media_kind="", caption="", duration_sec=0, ptt=False, delete_source=False):
+    res = _request(
         "POST",
         "/api/messages/send_media",
         {
@@ -429,9 +474,13 @@ def send_media(jid, file_path, media_kind="", caption="", duration_sec=0, ptt=Fa
             "caption": caption or "",
             "duration_sec": int(duration_sec or 0),
             "ptt": bool(ptt),
+            "delete_source": bool(delete_source),
         },
         timeout=90,
     )
+    if delete_source and isinstance(res, dict) and res.get("ok"):
+        cleanup_ephemeral_photo(file_path)
+    return res
 
 
 def edit_message(jid, msg_id, text):
@@ -453,7 +502,7 @@ def download_media(jid, msg_id):
 def save_media_to_gallery(rel_path, media_type="image"):
     src = os.path.join(DATA_DIR, "media", os.path.basename(rel_path))
     if not os.path.exists(src):
-        return {"ok": False, "error": "Plik nie został jeszcze pobrany"}
+        return {"ok": False, "error": _py_tr("File not downloaded yet", "Plik nie został jeszcze pobrany")}
     if media_type == "image":
         dst_dir = os.path.expanduser("~/Pictures/FishWhatsApp")
     elif media_type == "video":
@@ -863,3 +912,251 @@ def list_directory(path="", mode="all"):
         "entries": entries,
         "sdcard_mounts": sdcard_mounts,
     }
+
+
+# === Default Sailfish Camera Capture & Ephemeral Photo Cleanup ===
+# Launches jolla-camera (rear or front), detects the newly snapped photo, and purges it plus thumbnails after sending.
+
+def _camera_watch_dirs():
+    dirs = [os.path.abspath(os.path.expanduser("~/Pictures/Camera"))]
+    for m in detect_microsd_mounts(include_stats=False):
+        base = m.get("path") or ""
+        if not base:
+            continue
+        for sub in ("Pictures/Camera", "DCIM/Camera"):
+            cand = os.path.abspath(os.path.join(base, sub))
+            if cand not in dirs:
+                dirs.append(cand)
+    return dirs
+
+
+def _snapshot_camera_dirs(dirs):
+    snap = {}
+    for d in dirs:
+        names = set()
+        if os.path.isdir(d):
+            try:
+                with os.scandir(d) as it:
+                    for entry in it:
+                        names.add(entry.name)
+            except OSError:
+                pass
+        snap[d] = names
+    return snap
+
+
+def cleanup_ephemeral_photo(file_path):
+    """Delete a captured camera photo from disk and purge any cached Sailfish/freedesktop thumbnails."""
+    if not file_path:
+        return {"ok": True, "deleted": False}
+    abs_path = os.path.abspath(os.path.expanduser(str(file_path)))
+    real_path = os.path.realpath(abs_path)
+    deleted = False
+    try:
+        if os.path.isfile(abs_path):
+            os.remove(abs_path)
+            deleted = True
+    except OSError:
+        pass
+
+    candidate_paths = [abs_path]
+    if real_path and real_path != abs_path:
+        candidate_paths.append(real_path)
+
+    home = os.path.expanduser("~")
+    thumb_dirs = (
+        os.path.join(home, ".cache", "thumbnails", "normal"),
+        os.path.join(home, ".cache", "thumbnails", "large"),
+        os.path.join(home, ".cache", "thumbnails", "x-large"),
+        os.path.join(home, ".cache", "thumbnails", "xx-large"),
+        os.path.join(home, ".cache", "thumbnails", "fail", "gnome-thumbnail-factory"),
+        os.path.join(home, ".cache", "org.nemomobile", "thumbnails"),
+    )
+    for cand in candidate_paths:
+        uri = "file://" + urllib.parse.quote(cand, safe="/")
+        digest = hashlib.md5(uri.encode("utf-8")).hexdigest() + ".png"
+        for tdir in thumb_dirs:
+            tpath = os.path.join(tdir, digest)
+            try:
+                if os.path.isfile(tpath):
+                    os.remove(tpath)
+            except OSError:
+                pass
+    return {"ok": True, "deleted": deleted}
+
+
+def _launch_default_camera(facing="back"):
+    dbus_send = shutil.which("dbus-send")
+    if dbus_send:
+        if facing == "front":
+            cmd = [
+                dbus_send, "--session", "--type=method_call",
+                "--dest=com.jolla.camera", "/",
+                "com.jolla.camera.ui.showFrontViewfinder",
+                "boolean:true",
+            ]
+        else:
+            cmd = [
+                dbus_send, "--session", "--type=method_call",
+                "--dest=com.jolla.camera", "/",
+                "com.jolla.camera.ui.showViewfinder",
+                "variant:string:",
+            ]
+        try:
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+            if res.returncode == 0:
+                return True, ""
+        except Exception:
+            pass
+
+    invoker = shutil.which("invoker")
+    cam_bin = shutil.which("jolla-camera") or "/usr/bin/jolla-camera"
+    if not os.path.exists(cam_bin):
+        return False, _py_tr("Default camera app (jolla-camera) not found", "Nie znaleziono domyślnej aplikacji aparatu (jolla-camera)")
+    try:
+        if invoker:
+            cmd = [invoker, "--type=silica-media,silica-qt5", "-A", "--", cam_bin]
+        else:
+            cmd = [cam_bin]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
+
+def _find_new_camera_photo(session):
+    best_path = ""
+    best_mtime = 0.0
+    best_size = 0
+    started_at = session["started_at"]
+    baseline = session["baseline"]
+    for d in session["dirs"]:
+        if not os.path.isdir(d):
+            continue
+        known = baseline.get(d) or set()
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".") or name in known:
+                        continue
+                    ext = os.path.splitext(name)[1].lower()
+                    if ext not in _IMG_EXTS:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if st.st_size < 512 or st.st_mtime < (started_at - 2.0):
+                        continue
+                    if st.st_mtime >= best_mtime:
+                        best_mtime = st.st_mtime
+                        best_path = entry.path
+                        best_size = st.st_size
+        except OSError:
+            continue
+    return best_path, best_size
+
+
+def _wait_file_stable(path, initial_size, stop_evt):
+    last_size = initial_size
+    for _ in range(6):
+        if stop_evt.wait(0.15):
+            return False
+        try:
+            cur_size = os.path.getsize(path)
+        except OSError:
+            return False
+        if cur_size > 512 and cur_size == last_size:
+            return True
+        last_size = cur_size
+    return last_size > 512
+
+
+def _finish_camera_session(session, photo_path):
+    global _cam_session, _cam_stop_evt
+    with _cam_lock:
+        if _cam_session is not session or session.get("completed"):
+            return False
+        session["completed"] = True
+        if _cam_stop_evt is not None:
+            _cam_stop_evt.set()
+        _cam_session = None
+        _cam_stop_evt = None
+    _emit("wa_event", {
+        "type": "camera_photo_ready",
+        "data": {"chat_jid": session["chat_jid"], "path": photo_path},
+    })
+    return True
+
+
+def _camera_watch_loop(session, stop_evt):
+    global _cam_session, _cam_stop_evt
+    deadline = time.monotonic() + 180.0
+    while not stop_evt.is_set() and time.monotonic() < deadline:
+        path, size = _find_new_camera_photo(session)
+        if path and _wait_file_stable(path, size, stop_evt):
+            _finish_camera_session(session, path)
+            return
+        stop_evt.wait(0.5)
+    with _cam_lock:
+        if _cam_session is session:
+            _cam_session = None
+            _cam_stop_evt = None
+
+
+def start_camera_capture(chat_jid, facing="back"):
+    """Launch Sailfish OS default Camera (rear or front) and watch for the newly captured photo."""
+    global _cam_session, _cam_stop_evt
+    facing = "front" if str(facing).lower() == "front" else "back"
+    dirs = _camera_watch_dirs()
+    session = {
+        "chat_jid": str(chat_jid or ""),
+        "facing": facing,
+        "dirs": dirs,
+        "baseline": _snapshot_camera_dirs(dirs),
+        "started_at": time.time(),
+        "completed": False,
+    }
+
+    ok, err = _launch_default_camera(facing)
+    if not ok:
+        return {"ok": False, "error": err or _py_tr("Failed to open camera", "Nie udało się uruchomić aparatu")}
+
+    stop_evt = threading.Event()
+    with _cam_lock:
+        if _cam_stop_evt is not None:
+            _cam_stop_evt.set()
+        _cam_stop_evt = stop_evt
+        _cam_session = session
+
+    t = threading.Thread(target=_camera_watch_loop, args=(session, stop_evt), daemon=True)
+    t.start()
+    return {"ok": True, "facing": facing, "dirs": dirs}
+
+
+def check_camera_capture():
+    """Immediately scan for a newly snapped camera photo when FishWhatsApp returns to the foreground."""
+    with _cam_lock:
+        session = _cam_session
+        stop_evt = _cam_stop_evt
+    if session is None or stop_evt is None or session.get("completed"):
+        return {"ok": True, "active": False, "path": ""}
+    path, size = _find_new_camera_photo(session)
+    if path and _wait_file_stable(path, size, stop_evt):
+        _finish_camera_session(session, path)
+        return {"ok": True, "active": False, "path": path}
+    return {"ok": True, "active": True, "path": ""}
+
+
+def cancel_camera_capture(delete_path=""):
+    """Stop waiting for a camera photo and optionally purge an unsent captured photo from disk/cache."""
+    global _cam_session, _cam_stop_evt
+    with _cam_lock:
+        if _cam_stop_evt is not None:
+            _cam_stop_evt.set()
+        _cam_stop_evt = None
+        _cam_session = None
+    if delete_path:
+        cleanup_ephemeral_photo(delete_path)
+    return {"ok": True}

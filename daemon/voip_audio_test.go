@@ -161,3 +161,58 @@ func TestParseSourceOutputForPIDAndPrimaryInput(t *testing.T) {
 		t.Fatalf("primary input source ID = %q, want \"2\"", got)
 	}
 }
+
+func TestParseSinkAndSourceActivePorts(t *testing.T) {
+	sinksOut := `Sink #0
+	State: RUNNING
+	Name: sink.primary_output
+	Description: Primary output
+	Active Port: output-speaker
+
+Sink #1
+	State: SUSPENDED
+	Name: sink.deep_buffer
+	Active Port: output-earpiece
+`
+	if got := parseSinkActivePort(sinksOut, "sink.primary_output"); got != "output-speaker" {
+		t.Fatalf("primary output active port = %q, want output-speaker", got)
+	}
+	if got := parseSinkActivePort(sinksOut, "sink.deep_buffer"); got != "output-earpiece" {
+		t.Fatalf("deep_buffer active port = %q, want output-earpiece", got)
+	}
+	if got := parseSinkActivePort(sinksOut, "sink.missing"); got != "" {
+		t.Fatalf("missing sink active port = %q, want empty", got)
+	}
+
+	sourcesOut := `Source #2
+	State: RUNNING
+	Name: source.primary_input
+	Active Port: input-voice_call
+`
+	if got := parseSourceActivePort(sourcesOut, "source.primary_input"); got != "input-voice_call" {
+		t.Fatalf("primary input active port = %q, want input-voice_call", got)
+	}
+}
+
+func TestShouldTriggerRouteGuard(t *testing.T) {
+	positives := []string{
+		"Event 'change' on sink #0",
+		"Event 'change' on source #2",
+		"Event 'change' on card #1",
+	}
+	for _, line := range positives {
+		if !shouldTriggerRouteGuard(line) {
+			t.Fatalf("expected %q to trigger route guard", line)
+		}
+	}
+	negatives := []string{
+		"Event 'new' on client #42",
+		"Event 'change' on sink-input #18",
+		"Event 'remove' on source-output #7",
+	}
+	for _, line := range negatives {
+		if shouldTriggerRouteGuard(line) {
+			t.Fatalf("did not expect %q to trigger route guard", line)
+		}
+	}
+}
